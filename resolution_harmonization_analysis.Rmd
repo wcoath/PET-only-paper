@@ -1,0 +1,495 @@
+---
+title: "Prep centiloids for MR-free"
+author: "William Coath"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# Set up
+
+```{r paths}
+root_dir = "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper"
+data_dir = paste0(root_dir,"/data")
+out_dir = paste0(root_dir,"/output")
+  
+knitr::opts_knit$set(root.dir = data_dir)
+#colour pallete
+cbbPalette <- c("#E69F00", "#56B4E9", "#009E73","#CC79A7","#D55E00","#999999", "#0072B2","darkgreen","coral1","#000000")
+
+```
+
+### Load in packages
+
+
+```{r packages}
+library(tidyverse)
+library(ggpubr)
+library(gtsummary)
+library(ggpmisc)
+```
+
+
+## Load data
+
+```{r}
+df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_nomcsa.csv')) %>%
+  mutate(file_name = basename(pet_sum),
+         file_name = gsub(".nii","",file_name))
+
+test.set.v2 <- read.csv(paste0(data_dir,'/PETsmooth_V2_test_set_estimate_fwhm-mm_20260430-151415.csv')) 
+
+test.set.v2 <- read.csv(paste0(data_dir,'/PETsmooth_V2_test_set.csv')) %>%
+  mutate(file_name = basename(pet_sum),
+         file_name = gsub(".nii","",file_name)) %>%
+  left_join(.,test.set.v2, by = "file_name") %>%
+  rename(resest_1_xy_v1=resest_1_xy,
+         resest_1_z_v1=resest_1_z,
+         resest_2_xy_v1=resest_2_xy,
+         resest_2_z_v1=resest_2_z,
+         resest_3_xy_v1=resest_4_xy,
+         resest_3_z_v1=resest_4_z,
+         resest_2_xy_v2=x,
+         resest_2_z_v2=z) %>%
+  select(participant_id,pet_age,tracer,cohort, file_name,
+         resest_1_xy_v1,resest_1_z_v1,
+         resest_2_xy_v1,resest_2_z_v1,
+         resest_3_xy_v1,resest_3_z_v1,
+         resest_2_xy_v2,resest_2_z_v2) %>%
+  mutate(resest_1_avg_v1= (resest_1_xy_v1^2 * resest_1_z_v1)^(1/3),
+         resest_2_avg_v1= (resest_2_xy_v1^2 * resest_2_z_v1)^(1/3),
+         resest_3_avg_v1= (resest_3_xy_v1^2 * resest_3_z_v1)^(1/3),
+         resest_2_avg_v2= (resest_2_xy_v2^2 * resest_2_z_v2)^(1/3)) %>%
+  mutate(reason = ifelse(resest_3_avg_v1<4,"3rd Low",
+                         ifelse(resest_3_avg_v1>9,"3rd High","Control"))) %>%
+  pivot_longer(cols = resest_1_xy_v1:resest_2_avg_v2,names_sep = "_",values_to = "fwhm_mm",names_to = c("type","estorder","plane","version")) %>%
+  mutate(estorder = factor(estorder, levels = c(1,2,3), labels = c("1st","2nd","3rd"))) %>%
+  mutate(version = factor(version, levels = c("v1","v2"), labels = c("v1","v2")))
+
+```
+
+
+## spatial resolution
+
+```{r}
+
+estres.df <- df  %>%
+  filter(proc=="WCWM") %>%
+  select(participant_id,tracer,cohort,pet_age,cl,will_comment,will_verdict,file_name,
+         resest_1_xy,resest_2_xy,resest_4_xy,
+         resest_1_z,resest_2_z,resest_4_z) %>%
+  rename(resest_3_xy=resest_4_xy,resest_3_z=resest_4_z) %>%
+   mutate(resest_1_avg= (resest_1_xy^2 * resest_1_z)^(1/3),
+          resest_2_avg= (resest_2_xy^2 * resest_2_z)^(1/3),
+          resest_3_avg= (resest_3_xy^2 * resest_3_z)^(1/3)
+          ) %>%
+  pivot_longer(cols = resest_1_xy:resest_3_avg,names_sep = "_",values_to = "fwhm_mm",names_to = c("type","estorder","plane")) %>%
+  mutate(estorder = factor(estorder, levels = c(1,2,3), labels = c("1st","2nd","3rd"))) %>%
+  distinct()
+
+
+estres.df$cohort <- factor(estres.df$cohort, levels = c("ADNI","OASIS","WISC"))
+
+estres.bl.df <- estres.df %>%
+  group_by(participant_id,estorder,plane) %>%
+  filter(pet_age == min(pet_age)) %>%
+  ungroup()
+
+estres.bl.df %>%
+  filter(estorder=="1st",plane=="avg") %>%
+  group_by(cohort) %>%
+  summarise(n = n())
+
+```
+
+
+## plot
+1st, 2nd and 3rd estimates geometric mean
+
+```{r}
+target_mm <- 7
+plot.df <- estres.bl.df %>%
+  filter(plane=="avg")
+
+round(quantile(plot.df$fwhm_mm[plot.df$estorder=="1st"],0.8), digits = 2)
+
+
+tbl <- plot.df %>%
+  group_by(estorder) %>%
+  summarise(n = n(),
+            mean_fwhm = round(mean(fwhm_mm),digits=1), 
+            sd_fwhm = round(sd(fwhm_mm),digits=1), 
+            median_fwhm = round(median(fwhm_mm),digits=1),
+            q1_fwhm = round(quantile(fwhm_mm,0.25),digits=1),
+            q3_fwhm = round(quantile(fwhm_mm,0.75),digits=1),
+            mae_target = round(mean(abs(fwhm_mm - target_mm)),digits =1),
+            sd_error_target = round(sd(abs(fwhm_mm - target_mm)),digits =1),
+            n_under_4mm = sum(fwhm_mm<4, na.rm = T),
+            perc_under_4mm = round(100*(n_under_4mm/n),digits =1)
+            )
+
+tbl
+
+tbl.cohort <- plot.df %>%
+  group_by(cohort,estorder) %>%
+  summarise(n = n(),
+            mean_fwhm = round(mean(fwhm_mm),digits=1), 
+            sd_fwhm = round(sd(fwhm_mm),digits=1), 
+            median_fwhm = round(median(fwhm_mm),digits=1),
+            q1_fwhm = round(quantile(fwhm_mm,0.25),digits=1),
+            q3_fwhm = round(quantile(fwhm_mm,0.75),digits=1),
+            mae_target = round(mean(abs(fwhm_mm - target_mm)),digits =1),
+            sd_error_target = round(sd(abs(fwhm_mm - target_mm)),digits =1),
+            n_under_4mm = sum(fwhm_mm<4, na.rm = T),
+            perc_under_4mm = round(100*(n_under_4mm/n),digits =1)
+            )
+
+tbl.cohort
+
+p <- plot.df %>%
+  ggplot(aes(x=estorder,y=fwhm_mm)) +
+  geom_point(alpha=0.05) +
+  geom_line(aes(group=interaction(participant_id,tracer)),alpha=0.05) +
+  geom_boxplot(fill=NA,col=cbbPalette[5],outliers = F) +
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_shape_manual(values = c(1,16,17), name  = "Cohort")+
+  geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
+  labs(y = "Resolution estimation FWHM (mm)", x = "Estimation order")+
+  theme_minimal() +
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5),
+        plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm")) +
+  facet_wrap(~cohort)
+p
+png(paste0(out_dir,"/resolutoion_estimates_estorder.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+```
+
+
+## ANOVA between cohorts
+Use first and third estimates
+
+```{r}
+
+# ANOVA between cohorts
+#before
+before_model.df <- plot.df %>%
+  filter(estorder=="1st") 
+
+before_model <- aov(fwhm_mm ~ cohort, data = before_model.df)
+#plot(before_model)
+summary(before_model)
+TukeyHSD(before_model)
+# Calculate Effect Size (Eta-Squared)
+
+model_sum <- summary(before_model)
+ss_between <- model_sum[[1]]["cohort", "Sum Sq"]
+ss_total <- sum(model_sum[[1]][, "Sum Sq"])
+eta_squared <- ss_between / ss_total
+print(paste("Eta-squared before preproc:", round(eta_squared, 2)))
+
+#after
+after_model.df <- plot.df %>%
+  filter(estorder=="3rd")
+
+after_model <- aov(fwhm_mm ~ cohort, data = after_model.df)
+#plot(after_model)
+summary(after_model)
+TukeyHSD(after_model)
+# Calculate Effect Size (Eta-Squared)
+model_sum <- summary(after_model)
+ss_between <- model_sum[[1]]["cohort", "Sum Sq"]
+ss_total <- sum(model_sum[[1]][, "Sum Sq"])
+eta_squared <- ss_between / ss_total
+print(paste("Eta-squared after preproc:", round(eta_squared, 2)))
+```
+
+## Combined harmonization summary table
+Combines per-cohort means/SDs before vs after, ANOVA SS, F, η²,
+mean signed deviation from 7 mm target, and pairwise cohort differences.
+
+```{r summary-table}
+target_mm <- 7
+
+# --- Per-cohort means and SDs, before and after ---
+cohort_summary <- plot.df %>%
+  filter(estorder %in% c("1st", "3rd")) %>%
+  group_by(cohort, estorder) %>%
+  summarise(n = n(),
+            mean_fwhm = mean(fwhm_mm),
+            sd_fwhm = sd(fwhm_mm),
+            mean_dev = mean(fwhm_mm - target_mm),  # signed deviation from 7
+            .groups = "drop") %>%
+  mutate(label = sprintf("%.2f ± %.2f", mean_fwhm, sd_fwhm)) %>%
+  select(cohort, estorder, n, label, mean_dev) %>%
+  pivot_wider(names_from = estorder,
+              values_from = c(label, mean_dev),
+              names_glue = "{estorder}_{.value}") 
+
+# Overall means (across all cohorts) for the "All" row
+overall_summary <- plot.df %>%
+  filter(estorder %in% c("1st", "3rd")) %>%
+  group_by(estorder) %>%
+  summarise(n = n(),
+            mean_fwhm = mean(fwhm_mm),
+            sd_fwhm = sd(fwhm_mm),
+            mean_dev = mean(fwhm_mm - target_mm),
+            .groups = "drop") %>%
+  mutate(label = sprintf("%.2f ± %.2f", mean_fwhm, sd_fwhm)) %>%
+  select(estorder, n, label, mean_dev) %>%
+  pivot_wider(names_from = estorder,
+              values_from = c(label, mean_dev),
+              names_glue = "{estorder}_{.value}") %>%
+  mutate(cohort = "All") %>%
+  select(cohort, everything())
+
+# Combine cohort rows + overall row
+means_block <- bind_rows(
+  cohort_summary %>% rename(N = `n`),
+  overall_summary %>% rename(N = `n`)
+) %>%
+  rename(`Before (mean ± SD)` = `1st_label`,
+         `After (mean ± SD)`  = `3rd_label`,
+         `Before Δ from 7 mm` = `1st_mean_dev`,
+         `After Δ from 7 mm`  = `3rd_mean_dev`) %>%
+  mutate(`Before Δ from 7 mm` = sprintf("%+.2f", `Before Δ from 7 mm`),
+         `After Δ from 7 mm`  = sprintf("%+.2f", `After Δ from 7 mm`))
+
+# --- ANOVA stats ---
+extract_anova <- function(model) {
+  s <- summary(model)[[1]]
+  ss_between <- s["cohort", "Sum Sq"]
+  ss_within  <- s["Residuals", "Sum Sq"]
+  ss_total   <- ss_between + ss_within
+  list(
+    df_between = s["cohort", "Df"],
+    df_within  = s["Residuals", "Df"],
+    ss_between = ss_between,
+    ss_within  = ss_within,
+    F          = s["cohort", "F value"],
+    p          = s["cohort", "Pr(>F)"],
+    eta2       = ss_between / ss_total
+  )
+}
+anova_before <- extract_anova(before_model)
+anova_after  <- extract_anova(after_model)
+
+anova_block <- tribble(
+  ~cohort, ~N, ~`Before (mean ± SD)`, ~`After (mean ± SD)`,
+  ~`Before Δ from 7 mm`, ~`After Δ from 7 mm`,
+
+  sprintf("Between-cohort SS (Df=%d)", anova_before$df_between),
+  NA_integer_,
+  sprintf("%.0f", anova_before$ss_between),
+  sprintf("%.0f", anova_after$ss_between),
+  "", "",
+
+  sprintf("Within-cohort SS (Df=%d)", anova_before$df_within),
+  NA_integer_,
+  sprintf("%.0f", anova_before$ss_within),
+  sprintf("%.0f", anova_after$ss_within),
+  "", "",
+
+  sprintf("F (%d, %d)", anova_before$df_between, anova_before$df_within),
+  NA_integer_,
+  sprintf("%.1f", anova_before$F),
+  sprintf("%.1f", anova_after$F),
+  "", "",
+
+  "η²", NA_integer_,
+  sprintf("%.2f", anova_before$eta2),
+  sprintf("%.2f", anova_after$eta2),
+  "", ""
+) %>%
+  mutate(N = as.character(N))
+
+means_block <- means_block %>% mutate(N = as.character(N))
+
+# --- Combine into one printable table ---
+combined_tbl <- bind_rows(means_block, anova_block) %>%
+  rename(Cohort = cohort)
+
+# Print as a kable
+knitr::kable(combined_tbl,
+             caption = sprintf(
+               "Resolution estimates by cohort, before and after harmonization. Δ from 7 mm is the signed mean deviation from the %d mm target. p < 2×10⁻¹⁶ for both ANOVAs.",
+               target_mm),
+             align = c("l", "r", "c", "c", "r", "r"))
+
+library(officer)
+
+## --- Export to PowerPoint ---
+out_pptx <- file.path(out_dir, "resol_anova_table.pptx")
+
+read_pptx() %>%
+  add_slide(layout = "Title and Content", master = "Office Theme") %>%
+  ph_with(value = "Spatial resolution",
+          location = ph_location_type(type = "title")) %>%
+  ph_with(value = combined_tbl,
+          location = ph_location(left = 0.25, top = 1.2,
+                                 width = 9.5, height = 5.5)) %>%
+  print(target = out_pptx)
+
+out_pptx
+```
+
+
+## Pairwise cohort differences (Tukey HSD)
+
+Differences in estimated FWHM (mm) between each pair of cohorts, before
+and after harmonization. After harmonization, all pairwise differences
+should collapse toward zero.
+
+```{r tukey-table}
+tidy_tukey <- function(model, label) {
+  tk <- TukeyHSD(model)$cohort
+  data.frame(
+    pair       = rownames(tk),
+    diff_mm    = tk[, "diff"],
+    lwr        = tk[, "lwr"],
+    upr        = tk[, "upr"],
+    p_adj      = tk[, "p adj"],
+    when       = label,
+    row.names  = NULL
+  )
+}
+
+tukey_before <- tidy_tukey(before_model, "Before")
+tukey_after  <- tidy_tukey(after_model,  "After")
+
+tukey_combined <- bind_rows(tukey_before, tukey_after) %>%
+  mutate(`diff (95% CI)` = sprintf("%+.2f (%+.2f, %+.2f)", diff_mm, lwr, upr),
+         `p (adj.)` = ifelse(p_adj < 0.001, "<0.001",
+                             sprintf("%.3f", p_adj))) %>%
+  select(when, pair, `diff (95% CI)`, `p (adj.)`) %>%
+  pivot_wider(names_from = when,
+              values_from = c(`diff (95% CI)`, `p (adj.)`),
+              names_glue = "{when}: {.value}") %>%
+  rename(`Pair` = pair)
+
+knitr::kable(tukey_combined,
+             caption = "Tukey HSD pairwise differences in estimated FWHM (mm) between cohorts. Differences are reported with 95% confidence intervals.",
+             align = c("l", "c", "c", "c", "c"))
+
+## --- Export to PowerPoint ---
+out_pptx <- file.path(out_dir, "resol_tukey_table.pptx")
+
+read_pptx() %>%
+  add_slide(layout = "Title and Content", master = "Office Theme") %>%
+  ph_with(value = "Spatial resolution",
+          location = ph_location_type(type = "title")) %>%
+  ph_with(value = tukey_combined,
+          location = ph_location(left = 0.25, top = 1.2,
+                                 width = 9.5, height = 5.5)) %>%
+  print(target = out_pptx)
+
+out_pptx
+```
+
+
+## check out v1 vs v2
+
+```{r}
+
+test.set.v2$reason <- factor(test.set.v2$reason, levels = c("3rd Low","3rd High","Control"))
+test.set.v2$cohort <- factor(test.set.v2$cohort, levels = c("ADNI","OASIS","MCSA","WISC"))
+
+p <- test.set.v2 %>%
+  ggplot(aes(x=estorder,y=fwhm_mm)) +
+  geom_point(alpha=0.25,aes(col=version,shape=version)) +
+  geom_line(aes(group=interaction(participant_id,version)),alpha=0.05) +
+  #geom_boxplot(fill=NA,col=cbbPalette[5],outliers = F) +
+  scale_color_manual(values = c("black","red"), name  = "PETsmooth version")+
+  scale_shape_manual(values = c(1,16), name  = "PETsmooth version")+
+  geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
+  labs(y = "Resolution estimation FWHM (mm)", x = "Estimation order")+
+  theme_minimal() +
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5),
+        plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm")) +
+  facet_wrap(reason~cohort,ncol=4)
+p
+png(paste0(out_dir,"/resolutoion_estimates_estorder_version.png"), res=600, units = "in",width=10, height=10)
+p
+dev.off()
+```
+
+
+
+
+```{r}
+
+library(ggside)
+plot.df <- test.set.v2 %>%
+  pivot_wider(id_cols = c(file_name,cohort,tracer,reason,estorder,plane), names_from = version, values_from = fwhm_mm) %>%
+  mutate(v1=round(v1,digits=2),
+         v2=round(v2,digits=2),
+         version_identical = v1==v2)
+
+plot.df <- plot.df %>%
+  filter(!is.na(v2),!is.na(v1))
+
+p <- plot.df %>%
+  ggplot(aes(x = v1, y = v2)) +
+  geom_point(alpha = 1, aes(col = version_identical)) +
+  geom_abline(slope = 1, intercept = 0, col = "grey", linetype = "dashed") +
+  geom_hline(yintercept = 7, col = "red", linetype = "dashed") +
+  geom_vline(xintercept = 7, col = "red", linetype = "dashed") +
+  geom_xsidedensity(aes(y = after_stat(density)), alpha = 0.5) +
+  geom_ysidedensity(aes(x = after_stat(density)), alpha = 0.5) +
+  scale_x_continuous(limits = c(3, 18), breaks = seq(4, 18, 2)) +
+  scale_y_continuous(limits = c(3, 18), breaks = seq(4, 18, 2)) +
+  labs(y = "PETsmooth v2", x = "PETsmooth v1", title = "2nd Estimate") +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_text(size=12),
+    axis.text.x = element_text(size=12),
+    axis.title.y = element_text(size=14),
+    axis.title.x = element_text(size=14),
+    plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+    panel.grid.minor = element_blank(),
+    legend.text = element_text(size=12),
+    legend.position = "bottom",
+    legend.background = element_rect(fill=NA,colour="grey"),
+    panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+    strip.text = element_text(size=16,hjust=0.5),
+    plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"),
+    ggside.axis.text = element_blank(),
+    ggside.panel.scale = 0.15  # controls size of marginal panels
+  ) +
+  facet_wrap(reason~cohort,ncol=4)
+
+p
+
+png(paste0(out_dir,"/resolutoion_estimates_estorder_version.png"), res=600, units = "in",width=10, height=10)
+p
+dev.off()
+
+```
+

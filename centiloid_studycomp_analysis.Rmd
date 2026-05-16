@@ -1,0 +1,787 @@
+---
+title: "Processing comparison analysis"
+author: "William Coath"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# Set up
+
+```{r paths}
+root_dir = "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper"
+data_dir = paste0(root_dir,"/data")
+out_dir = paste0(root_dir,"/output")
+  
+knitr::opts_knit$set(root.dir = data_dir)
+#colour pallete
+cbbPalette <- c("#E69F00", "#56B4E9", "#009E73","#CC79A7","#D55E00","#999999", "#0072B2","darkgreen","coral1","#000000")
+
+COHORT_COLS <- c(ADNI   = "#0072B2",
+                 OASIS  = "#D55E00",
+                 WISC   = "#009E73")
+
+```
+
+### Load in packages
+
+
+```{r packages}
+library(tidyverse)
+library(ggpubr)
+library(gtsummary)
+library(ggpmisc)
+```
+
+
+## Load data
+
+```{r}
+df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_studycomparison.csv')) %>%
+  mutate(proc = factor(ifelse(proc=='SITE','Study.spec',
+                        ifelse(proc=='WC','T.WC',
+                              ifelse(proc=='WCWM','T.WCWM',"UNKNOWN"
+                       ))), levels = c("Study.spec","T.WC","T.WCWM"), labels = c("Study-specific","TEMPOS-WC","TEMPOS-COMP")))
+```
+
+### Spaghetti
+
+```{r}
+# site comp
+p <- df %>%
+  #filter(cohort=="OASIS") %>%
+  ggplot(aes(x=pet_age,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.5,size=0.5) +
+  geom_line(aes(group=interaction(proc,participant_id)),alpha=0.5) +
+  #geom_hline(yintercept = 100, linetype = "dashed") +
+  #geom_text(aes(label = participant_id), vjust = 1.5) +
+  #scale_color_manual(values = cbbPalette, name  = "Processing")+
+  labs(y = "CL", x = "Age (years)")+
+  theme_bw() +
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "none",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5),
+        plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm")) +
+  facet_wrap(facets=c("cohort","tracer","proc"), ncol=3)
+p
+
+png(paste0(out_dir,"/site_comp_spag_reference.png"), res=600, units = "in",width=10, height=15)
+p
+dev.off()
+```
+
+
+## baseline positivity rate at 20 CL by cohort/proc
+
+```{r}
+baseline.df <- df %>%
+  arrange(participant_id, proc, pet_age) %>%
+  group_by(participant_id, proc) %>%
+  slice(1) %>%
+  ungroup() %>%
+  mutate(a_pos = cl >= 20)
+
+prop.df <- baseline.df %>%
+  group_by(proc, cohort) %>%
+  summarise(
+    n        = n(),
+    n_pos    = sum(a_pos),
+    pct_pos  = 100 * n_pos / n,
+    .groups  = "drop"
+  )
+
+prop.df
+
+p <- prop.df %>%
+  ggplot(aes(x = cohort, y = pct_pos, fill = cohort)) +
+  geom_col() +
+  geom_text(aes(label = sprintf("%.1f%%\n(n=%d)", pct_pos, n)),
+            vjust = -0.3, size = 3.5) +
+  labs(x = "Cohort", y = "% A+ at baseline (CL \u2265 20)") +
+  scale_fill_manual(values = COHORT_COLS) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  facet_wrap(~ proc) +
+  theme_bw() +
+  theme(legend.position = 'none',
+        axis.text       = element_text(size = 12),
+        axis.title.y      = element_text(size = 12),
+        axis.title.x      = element_blank(),
+        panel.grid.major.x = element_blank(),
+        strip.text      = element_text(size = 14, hjust = 0.5, vjust = 0.5, face = "bold")
+  )
+p
+
+
+png(paste0(out_dir,"/sitecomp_baseline_positivity_rates_proc_cohort.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+```
+
+## Threshold sweep
+
+```{r}
+thresholds <- c(10, 15, 20, 25, 30, 35, 40)
+
+prop.thresh.df <- baseline.df %>%
+  tidyr::crossing(threshold = thresholds) %>%
+  mutate(a_pos = cl >= threshold) %>%
+  group_by(proc, cohort, tracer, threshold) %>%
+  summarise(
+    n       = n(),
+    n_pos   = sum(a_pos),
+    pct_pos = 100 * n_pos / n,
+    .groups = "drop"
+  ) %>%
+  mutate(threshold = factor(threshold, levels = thresholds))
+
+p <- prop.thresh.df %>%
+  ggplot(aes(x = proc, y = pct_pos,
+             color = threshold, group = threshold)) +
+  geom_line(aes(group = threshold), size = 0.8) +
+  geom_point(size = 2.5) +
+  labs(y = "% above threshold at baseline",
+       color = "CL threshold") +
+  scale_color_viridis_d(option = "plasma", end = 0.9) +
+  #scale_y_continuous(limits = c(0, 60)) +
+  facet_wrap(tracer~ cohort) +
+  theme_bw() +
+  theme(legend.position = 'right',
+        axis.text.y       = element_text(size = 12),
+        axis.text.x       = element_text(size = 10, angle = 65,hjust = 1, vjust = 1),
+        axis.title.y      = element_text(size = 12),
+        axis.title.x      = element_blank(),
+        legend.text     = element_text(size = 10),
+        legend.title    = element_text(size = 12, face = "bold"),
+        strip.text      = element_text(size = 14, hjust = 0.5, vjust = 0.5, face = "bold")
+  )
+p
+
+png(paste0(out_dir,"/baseline_positivity_rates_proc_cohort_thresholds.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+```
+
+
+```{r}
+library(psych)
+#library(dplyr)
+#library(tidyr)
+library(purrr)
+
+## --- Positivity rates at CL >= 20, wide by proc, stratified by tracer ---
+pos.tbl <- baseline.df %>%
+  select(participant_id, cohort, tracer, proc, cl) %>%
+  mutate(a_pos = cl >= 20) %>%
+  group_by(cohort, tracer, proc) %>%
+  summarise(
+    n       = n(),
+    n_pos   = sum(a_pos),
+    pct_pos = 100 * n_pos / n,
+    .groups = "drop"
+  ) %>%
+  mutate(cell = sprintf("%.1f%% (%d/%d)", pct_pos, n_pos, n)) %>%
+  select(cohort, tracer, proc, cell) %>%
+  pivot_wider(names_from = proc, values_from = cell, names_prefix = "pos_")
+
+## --- Wide-format paired data, keyed by (participant, cohort, tracer) ---
+paired.df <- baseline.df %>%
+  select(participant_id, cohort, tracer, proc, cl) %>%
+  pivot_wider(names_from = proc, values_from = cl, names_prefix = "cl_")
+
+## --- Define the three pairwise comparisons ---
+comparisons <- tibble::tribble(
+  ~comparison,    ~m1,     ~m2,
+  "TEMPOS-WC vs Study-specific",   "TEMPOS-WC",    "Study-specific",
+  "TEMPOS-COMP vs Study-specific", "TEMPOS-COMP",  "Study-specific",
+  "TEMPOS-WC vs TEMPOS-COMP",   "TEMPOS-WC",    "TEMPOS-COMP"
+)
+
+## --- Helper: compute agreement metrics for one subset ---
+compute_agreement <- function(d, m1, m2) {
+  x  <- d[[paste0("cl_", m1)]]
+  y  <- d[[paste0("cl_", m2)]]
+  ok <- !is.na(x) & !is.na(y)
+  x  <- x[ok]; y <- y[ok]
+  ax <- x >= 20
+  ay <- y >= 20
+
+  if (length(x) < 3 || length(unique(ax)) < 2 || length(unique(ay)) < 2) {
+    return(tibble(
+      n_paired = length(x), n_agree = sum(ax == ay),
+      pct_agree = if (length(x)) round(100 * mean(ax == ay), 1) else NA_real_,
+      kappa = NA_real_, kappa_lo = NA_real_, kappa_hi = NA_real_,
+      r2 = NA_real_, rho = NA_real_, rho_p = NA_real_
+    ))
+  }
+
+  k    <- psych::cohen.kappa(cbind(ax, ay))
+  pear <- suppressWarnings(cor.test(x, y, method = "pearson"))
+  sp   <- suppressWarnings(cor.test(x, y, method = "spearman", exact = FALSE))
+
+  tibble(
+    n_paired  = length(x),
+    n_agree   = sum(ax == ay),
+    pct_agree = round(100 * mean(ax == ay), 1),
+    kappa     = k$kappa,
+    kappa_lo  = k$confid["unweighted kappa", "lower"],
+    kappa_hi  = k$confid["unweighted kappa", "upper"],
+    r2        = unname(pear$estimate)^2,
+    rho       = unname(sp$estimate),
+    rho_p     = sp$p.value
+  )
+}
+
+## --- Compute agreement for every (comparison x cohort x tracer) combo ---
+agreement.tbl <- comparisons %>%
+  crossing(paired.df %>% distinct(cohort, tracer)) %>%
+  mutate(
+    metrics = pmap(list(m1, m2, cohort, tracer), function(m1, m2, coh, trc) {
+      sub <- paired.df %>% filter(cohort == coh, tracer == trc)
+      compute_agreement(sub, m1, m2)
+    })
+  ) %>%
+  unnest(metrics) %>%
+  mutate(
+    kappa_ci = ifelse(is.na(kappa), "—",
+                      sprintf("%.2f (%.2f, %.2f)", kappa, kappa_lo, kappa_hi)),
+    r2_fmt   = ifelse(is.na(r2),  "—", sprintf("%.2f", r2)),
+    rho_fmt  = ifelse(is.na(rho), "—", sprintf("%.2f", rho))
+  )
+
+## --- Combined summary table ---
+summary.tbl <- agreement.tbl %>%
+  select(cohort, tracer, comparison, n_paired, pct_agree, kappa_ci, r2_fmt, rho_fmt) %>%
+  left_join(pos.tbl, by = c("cohort", "tracer")) %>%
+  select(cohort, tracer,
+         starts_with("pos_"),
+         comparison, n_paired, pct_agree, kappa_ci, r2_fmt, rho_fmt) %>%
+  rename(
+    `TEMPOS-WC: % A+ (n/N)`         = `pos_TEMPOS-WC`,
+    `TEMPOS-COMP: % A+ (n/N)`       = `pos_TEMPOS-COMP`,
+    `Study-specific: % A+ (n/N)`       = `pos_Study-specific`,
+    `Comparison`             = comparison,
+    `N paired`               = n_paired,
+    `% agreement`            = pct_agree,
+    `Cohen's kappa (95% CI)` = kappa_ci,
+    `R²`                     = r2_fmt,
+    `Spearman's ρ`           = rho_fmt
+  ) %>%
+  arrange(cohort, tracer, Comparison)
+
+summary.tbl
+
+```
+
+
+Export table in powerpoint
+
+```{r}
+
+library(flextable)
+library(officer)
+
+## --- Build a flextable from summary.tbl ---
+ft <- flextable(summary.tbl) %>%
+  theme_booktabs() %>%
+  align(align = "center", part = "all") %>%
+  align(j = c("cohort", "tracer", "Comparison"), align = "left", part = "all") %>%
+  bold(part = "header") %>%
+  fontsize(size = 9, part = "all") %>%
+  fontsize(size = 10, part = "header") %>%
+  # Merge repeated cohort/tracer/positivity cells vertically for readability
+  merge_v(j = c("cohort", "tracer",
+                "TEMPOS-WC: % A+ (n/N)", "TEMPOS-COMP: % A+ (n/N)", "Study-specific: % A+ (n/N)")) %>%
+  valign(valign = "top", part = "body") %>%
+  autofit() %>%
+  fit_to_width(max_width = 9.5)   # PPT slide is ~10" wide; leave a margin
+
+ft   # preview in RStudio Viewer
+
+## --- Export to PowerPoint ---
+out_pptx <- file.path(out_dir, "agreement_table.pptx")
+
+read_pptx() %>%
+  add_slide(layout = "Title and Content", master = "Office Theme") %>%
+  ph_with(value = "Per-cohort agreement between processing methods",
+          location = ph_location_type(type = "title")) %>%
+  ph_with(value = ft,
+          location = ph_location(left = 0.25, top = 1.2,
+                                 width = 9.5, height = 5.5)) %>%
+  print(target = out_pptx)
+
+out_pptx
+```
+
+
+```{r}
+## --- Compute kappa across thresholds, per cohort, tracer, and pairwise comparison ---
+
+comparisons <- tibble::tribble(
+  ~comparison,    ~m1,     ~m2,
+  "TEMPOS-WC vs Study-specific",   "TEMPOS-WC",    "Study-specific",
+  "TEMPOS-COMP vs Study-specific", "TEMPOS-COMP",  "Study-specific",
+  "TEMPOS-WC vs TEMPOS-COMP",   "TEMPOS-WC",    "TEMPOS-COMP"
+)
+
+## Helper: kappa with CI for one binary pair, with degenerate-case guards
+kappa_one <- function(a, b) {
+  ok <- !is.na(a) & !is.na(b)
+  a <- a[ok]; b <- b[ok]
+  n <- length(a)
+  if (n < 3 || length(unique(a)) < 2 || length(unique(b)) < 2) {
+    return(tibble(n_paired = n,
+                  kappa = NA_real_, kappa_lo = NA_real_, kappa_hi = NA_real_))
+  }
+  k <- tryCatch(psych::cohen.kappa(cbind(a, b)), error = function(e) NULL)
+  if (is.null(k)) {
+    tibble(n_paired = n,
+           kappa = NA_real_, kappa_lo = NA_real_, kappa_hi = NA_real_)
+  } else {
+    tibble(n_paired = n,
+           kappa    = k$kappa,
+           kappa_lo = k$confid["unweighted kappa", "lower"],
+           kappa_hi = k$confid["unweighted kappa", "upper"])
+  }
+}
+
+## Build the (comparison x cohort x tracer x threshold) grid and compute kappa
+kappa.sweep.df <- comparisons %>%
+  crossing(paired.df %>% distinct(cohort, tracer),
+           threshold = thresholds) %>%
+  mutate(
+    metrics = pmap(list(m1, m2, cohort, tracer, threshold),
+                   function(m1, m2, coh, trc, thr) {
+      sub <- paired.df %>% filter(cohort == coh, tracer == trc)
+      a <- sub[[paste0("cl_", m1)]] >= thr
+      b <- sub[[paste0("cl_", m2)]] >= thr
+      kappa_one(a, b)
+    })
+  ) %>%
+  unnest(metrics) %>%
+  mutate(
+    threshold  = factor(threshold, levels = thresholds),
+    comparison = factor(comparison, levels = comparisons$comparison)
+  )
+
+## --- Plot: tracer rows x comparison columns ---
+p <- kappa.sweep.df %>%
+  filter(tracer!="NAV4694") %>%
+  ggplot(aes(x = cohort, y = kappa,
+             color = threshold, group = threshold)) +
+  geom_hline(yintercept = 0.8, linetype = "dashed", color = "grey60") +
+  geom_pointrange(aes(ymin = kappa_lo, ymax = kappa_hi),
+                  position = position_dodge(width = 0.6),
+                  size = 0.4) +
+  labs(x = "Cohort",
+       y = "Cohen's \u03ba",
+       color = "CL threshold") +
+  scale_color_viridis_d(option = "plasma", end = 0.9) +
+  #coord_cartesian(ylim = c(0.5, 1)) +
+  facet_grid(tracer ~ comparison) +
+  theme_bw() +
+  theme(legend.position = 'right',
+        axis.text       = element_text(size = 12),
+        axis.title.x     = element_blank(),
+        axis.title.y      = element_text(size = 12),
+        legend.text     = element_text(size = 10),
+        legend.title    = element_text(size = 12, face = "bold"),
+        strip.text      = element_text(size = 11, hjust = 0.5, vjust = 0.5, face = "bold")
+  )
+p
+
+## --- Save: height scales with number of tracers ---
+n_tracers <- length(unique(kappa.sweep.df$tracer))
+png(paste0(out_dir, "/baseline_positivity_kappa_proc_cohort_tracer_thresholds.png"),
+    res = 600, units = "in", width = 10, height = 2.5 + 2.5 * n_tracers)
+print(p)
+dev.off()
+
+
+```
+
+
+## scatter plots
+
+```{r}
+
+library(patchwork)
+
+## --- Helper: build one scatter plot for a given comparison (m1 vs m2) ---
+make_scatter <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id, cohort, tracer,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      cohort_tracer = paste(cohort, tracer, sep = " / "),
+      agree_at_20   = (x_cl >= 20) == (y_cl >= 20)
+    )
+
+  # Order facets by cohort then tracer
+  ct_levels <- sub %>%
+    distinct(cohort, tracer, cohort_tracer) %>%
+    arrange(cohort, tracer) %>%
+    pull(cohort_tracer)
+  sub <- sub %>% mutate(cohort_tracer = factor(cohort_tracer, levels = ct_levels))
+
+  ggplot(sub, aes(x = x_cl, y = y_cl)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(yintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_point(aes(color = agree_at_20), alpha = 0.5, size = 1.2) +
+    geom_smooth(method = "lm", color = "black", size = 0.6) +
+    scale_color_manual(values = c(`TRUE` = cbbPalette[3], `FALSE` = cbbPalette[4]),
+                       name = "Agree at 20 CL",
+                       labels = c(`TRUE` = "Yes", `FALSE` = "No")) +
+    coord_equal() +
+    labs(x = paste(m1, "CL"),
+         y = paste(m2, "CL")) +
+    facet_wrap(~ cohort_tracer, ncol = 1) +
+        # theme_bw() +
+    # theme(plot.title    = element_text(size = 13, face = "bold", hjust = 0.5),
+    #       axis.text     = element_text(size = 10),
+    #       axis.title    = element_text(size = 11),
+    #       strip.text    = element_text(size = 10, face = "bold"),
+    #       panel.spacing = unit(0.4, "lines"))
+    theme_bw() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=15),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5,face="bold"),
+        plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"))
+
+}
+
+## --- Build one subplot per comparison ---
+plots <- pmap(comparisons, function(comparison, m1, m2) make_scatter(m1, m2))
+
+## --- Optional: share axis ranges across all subplots so the 1:1 line is honest ---
+all_vals <- paired.df %>%
+  select(starts_with("cl_")) %>%
+  unlist(use.names = FALSE)
+ax_lo <- min(all_vals, na.rm = TRUE)
+ax_hi <- max(all_vals, na.rm = TRUE)
+plots <- map(plots, ~ .x + coord_equal(xlim = c(ax_lo, ax_hi),
+                                       ylim = c(ax_lo, ax_hi)))
+
+## --- Combine ---
+p_scatter <- wrap_plots(plots, nrow = 1) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+p_scatter
+
+## --- Save: width scales with number of comparisons, height with number of combos ---
+n_comp   <- length(plots)
+n_combos <- length(unique(paste(paired.df$cohort, paired.df$tracer)))
+png(paste0(out_dir, "/baseline_pairwise_scatter.png"),
+    res = 600, units = "in",
+    width = 3.5 * n_comp, height = 1.5 + 2 * n_combos)
+print(p_scatter)
+dev.off()
+
+```
+### By cohort only
+```{r}
+
+
+## --- Helper: build one scatter plot for a given comparison (m1 vs m2) ---
+make_scatter <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id, cohort,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      cohort_tracer = cohort,
+      agree_at_20   = (x_cl >= 20) == (y_cl >= 20)
+    )
+
+  # Order facets by cohort
+  ct_levels <- sub %>%
+    distinct(cohort, cohort_tracer) %>%
+    arrange(cohort) %>%
+    pull(cohort_tracer)
+  sub <- sub %>% mutate(cohort_tracer = factor(cohort_tracer, levels = ct_levels))
+
+  ggplot(sub, aes(x = x_cl, y = y_cl)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(yintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_point(aes(color = agree_at_20), alpha = 0.5, size = 1.2) +
+    geom_smooth(method = "lm", color = "black", size = 0.6) +
+    scale_color_manual(values = c(`TRUE` = cbbPalette[3], `FALSE` = cbbPalette[4]),
+                       name = "Agree at 20 CL",
+                       labels = c(`TRUE` = "Yes", `FALSE` = "No")) +
+    #coord_equal() +
+    labs(x = paste(m1, "CL"),
+         y = paste(m2, "CL")) +
+    facet_wrap(~ cohort_tracer, ncol = 1) +
+    theme_bw() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=15),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5,face="bold"),
+        plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"))
+
+}
+
+## --- Build one subplot per comparison ---
+plots <- pmap(comparisons, function(comparison, m1, m2) make_scatter(m1, m2))
+
+## --- Optional: share axis ranges across all subplots so the 1:1 line is honest ---
+all_vals <- paired.df %>%
+  select(starts_with("cl_")) %>%
+  unlist(use.names = FALSE)
+ax_lo <- min(all_vals, na.rm = TRUE)
+ax_hi <- max(all_vals, na.rm = TRUE)
+plots <- map(plots, ~ .x + coord_cartesian(xlim = c(ax_lo, ax_hi),
+                                           ylim = c(ax_lo, ax_hi)))
+
+## --- Combine ---
+p_scatter <- wrap_plots(plots, nrow = 1) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+p_scatter
+
+## --- Save: width scales with number of comparisons, height with number of combos ---
+n_comp   <- length(plots)
+n_combos <- length(unique(paste(paired.df$cohort)))
+png(paste0(out_dir, "/baseline_pairwise_scatter_cohort.png"),
+    res = 600, units = "in",
+    width = 3.5 * n_comp, height = 1.5 + 2 * n_combos)
+print(p_scatter)
+dev.off()
+
+```
+
+## Bland-Altman plots
+
+```{r}
+## --- Helper: build a Bland-Altman plot for a given comparison (m1 vs m2) ---
+## x-axis: mean of the two methods; y-axis: m1 - m2.
+## Bias and 95% limits of agreement (LoA = bias +/- 1.96 * SD) are computed
+## per cohort/tracer panel so they reflect the actual data in each facet.
+make_bland_altman <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id, cohort, tracer,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      mean_cl       = (x_cl + y_cl) / 2,
+      diff_cl       = x_cl - y_cl,           # m1 - m2
+      cohort_tracer = paste(cohort, tracer, sep = " / ")
+    )
+
+  # Order facets by cohort then tracer (matches scatter plots)
+  ct_levels <- sub %>%
+    distinct(cohort, tracer, cohort_tracer) %>%
+    arrange(cohort, tracer) %>%
+    pull(cohort_tracer)
+  sub <- sub %>% mutate(cohort_tracer = factor(cohort_tracer, levels = ct_levels))
+
+  # Per-panel bias and 95% limits of agreement
+  stats.df <- sub %>%
+    group_by(cohort_tracer) %>%
+    summarise(
+      n      = n(),
+      bias   = mean(diff_cl),
+      sd_d   = sd(diff_cl),
+      loa_lo = bias - 1.96 * sd_d,
+      loa_hi = bias + 1.96 * sd_d,
+      .groups = "drop"
+    ) %>%
+    mutate(
+      label = sprintf("bias = %.2f\nLoA: %.2f, %.2f\nn = %d",
+                      bias, loa_lo, loa_hi, n)
+    )
+
+  ggplot(sub, aes(x = mean_cl, y = diff_cl)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(data = stats.df, aes(yintercept = bias),
+               color = cbbPalette[7], linewidth = 0.6) +
+    geom_hline(data = stats.df, aes(yintercept = loa_lo),
+               color = cbbPalette[5], linetype = "dotted", linewidth = 0.6) +
+    geom_hline(data = stats.df, aes(yintercept = loa_hi),
+               color = cbbPalette[5], linetype = "dotted", linewidth = 0.6) +
+    geom_point(alpha = 0.5, size = 1.2) +
+    geom_text(data = stats.df,
+              aes(x = -Inf, y = Inf, label = label),
+              hjust = -0.05, vjust = 1.1, size = 3, inherit.aes = FALSE) +
+    labs(x = paste0("Mean CL (",m1, ", ", m2, ")"),
+         y = paste0("Difference in CL (", m1, " - ", m2, ")")) +
+    facet_wrap(~ cohort_tracer, ncol = 1) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 14),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 16, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.text = element_text(size = 12),
+          legend.position = "bottom",
+          legend.background = element_rect(fill = NA, colour = "grey"),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          strip.text = element_text(size = 16, hjust = 0.5, face = "bold"),
+          plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"))
+}
+
+## --- Build one subplot per comparison ---
+ba_plots <- pmap(comparisons, function(comparison, m1, m2) make_bland_altman(m1, m2))
+
+## --- Share y-axis range across subplots so the spread is comparable ---
+all_diffs <- pmap(comparisons, function(comparison, m1, m2) {
+  paired.df[[paste0("cl_", m1)]] - paired.df[[paste0("cl_", m2)]]
+}) %>% unlist(use.names = FALSE)
+y_lo <- min(all_diffs, na.rm = TRUE)
+y_hi <- max(all_diffs, na.rm = TRUE)
+# pad a bit so per-panel annotations don't get clipped
+y_pad <- 0.1 * (y_hi - y_lo)
+ba_plots <- map(ba_plots, ~ .x + coord_cartesian(ylim = c(y_lo - y_pad, y_hi + y_pad)))
+
+## --- Combine: one column per comparison, mirrors the scatter layout ---
+p_ba <- wrap_plots(ba_plots, nrow = 1)
+p_ba
+
+## --- Save: dimensions mirror the scatter export ---
+n_comp   <- length(ba_plots)
+n_combos <- length(unique(paste(paired.df$cohort, paired.df$tracer)))
+png(paste0(out_dir, "/baseline_pairwise_bland_altman.png"),
+    res = 600, units = "in",
+    width = 3.5 * n_comp, height = 1.5 + 2 * n_combos)
+print(p_ba)
+dev.off()
+
+```
+
+
+## Bland-Altman plots by cohort
+
+```{r}
+## --- Helper: build a Bland-Altman plot for a given comparison (m1 vs m2) ---
+## x-axis: mean of the two methods; y-axis: m1 - m2.
+## Bias and 95% limits of agreement (LoA = bias +/- 1.96 * SD) are computed
+## per cohort panel so they reflect the actual data in each facet.
+make_bland_altman <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id, cohort,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      mean_cl       = (x_cl + y_cl) / 2,
+      diff_cl       = x_cl - y_cl,           # m1 - m2
+      cohort_tracer = cohort
+    )
+
+  # Order facets by cohort (matches scatter plots)
+  ct_levels <- sub %>%
+    distinct(cohort, cohort_tracer) %>%
+    arrange(cohort) %>%
+    pull(cohort_tracer)
+  sub <- sub %>% mutate(cohort_tracer = factor(cohort_tracer, levels = ct_levels))
+
+  # Per-panel bias and 95% limits of agreement
+  stats.df <- sub %>%
+    group_by(cohort_tracer) %>%
+    summarise(
+      n      = n(),
+      bias   = mean(diff_cl),
+      sd_d   = sd(diff_cl),
+      loa_lo = bias - 1.96 * sd_d,
+      loa_hi = bias + 1.96 * sd_d,
+      .groups = "drop"
+    ) %>%
+    mutate(
+      label = sprintf("bias = %.2f\nLoA: %.2f, %.2f\nn = %d",
+                      bias, loa_lo, loa_hi, n)
+    )
+
+  ggplot(sub, aes(x = mean_cl, y = diff_cl)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(data = stats.df, aes(yintercept = bias),
+               color = cbbPalette[7], linewidth = 0.6) +
+    geom_hline(data = stats.df, aes(yintercept = loa_lo),
+               color = cbbPalette[5], linetype = "dotted", linewidth = 0.6) +
+    geom_hline(data = stats.df, aes(yintercept = loa_hi),
+               color = cbbPalette[5], linetype = "dotted", linewidth = 0.6) +
+    geom_point(alpha = 0.5, size = 1.2) +
+    geom_text(data = stats.df,
+              aes(x = -Inf, y = Inf, label = label),
+              hjust = -0.05, vjust = 1.1, size = 3, inherit.aes = FALSE) +
+    labs(x = paste0("Mean CL (",m1, ", ", m2, ")"),
+         y = paste0("Difference in CL (", m1, " - ", m2, ")")) +
+    facet_wrap(~ cohort_tracer, ncol = 1) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 14),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 16, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.text = element_text(size = 12),
+          legend.position = "bottom",
+          legend.background = element_rect(fill = NA, colour = "grey"),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          strip.text = element_text(size = 16, hjust = 0.5, face = "bold"),
+          plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"))
+}
+
+## --- Build one subplot per comparison ---
+ba_plots <- pmap(comparisons, function(comparison, m1, m2) make_bland_altman(m1, m2))
+
+## --- Share y-axis range across subplots so the spread is comparable ---
+all_diffs <- pmap(comparisons, function(comparison, m1, m2) {
+  paired.df[[paste0("cl_", m1)]] - paired.df[[paste0("cl_", m2)]]
+}) %>% unlist(use.names = FALSE)
+y_lo <- min(all_diffs, na.rm = TRUE)
+y_hi <- max(all_diffs, na.rm = TRUE)
+# pad a bit so per-panel annotations don't get clipped
+y_pad <- 0.1 * (y_hi - y_lo)
+ba_plots <- map(ba_plots, ~ .x + coord_cartesian(ylim = c(y_lo - y_pad, y_hi + y_pad)))
+
+## --- Combine: one column per comparison, mirrors the scatter layout ---
+p_ba <- wrap_plots(ba_plots, nrow = 1)
+p_ba
+
+## --- Save: dimensions mirror the scatter export ---
+n_comp   <- length(ba_plots)
+n_combos <- length(unique(paste(paired.df$cohort)))
+png(paste0(out_dir, "/baseline_pairwise_bland_altman_cohort.png"),
+    res = 600, units = "in",
+    width = 3.5 * n_comp, height = 1.5 + 2 * n_combos)
+print(p_ba)
+dev.off()
+
+```
