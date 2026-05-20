@@ -89,7 +89,7 @@ if (nrow(pooled_full_tdrs) == 0)
 MIN_COVERAGE <- 0.1
 N_GRID       <- 500
 ALPHA_REP    <- 0.15
-MIN_TOT      <- 10   # filter rows where tot < MIN_TOT
+MIN_TOT      <- 3   # filter rows where tot < MIN_TOT
 SNAP_LO <- 0
 SNAP_HI <- 35
 SNAP_BY <- 5
@@ -109,6 +109,13 @@ COHORT_COLS <- c(ADNI   = "#0072B2",  # blue       (was #2166AC)
 TRACER_COLS <- c(FBP = "#CC79A7",     # reddish-purple (was #7B3F9E)
                  PIB = "#E69F00",     # orange         (was #E6A817)
                  FBB = "#009E73")     # green          (was #2CA02C)
+
+# Display-only relabelling for tracer legends. The data column and the
+# names of TRACER_COLS stay "PIB" (so colour matching is unaffected);
+# only the printed legend text is changed to "PiB". Any value other than
+# the exact string "PIB" is passed through unchanged, so this is safe to
+# apply to non-tracer scales (cohort/proc) too — they contain no "PIB".
+relabel_tracers <- function(x) ifelse(x == "PIB", "PiB", x)
 
 PROC_LABELS <- c(wcwm = "TEMPOS-COMP",
                  wc   = "TEMPOS-WC",
@@ -386,8 +393,10 @@ build_traj_panel <- function(reps_traj, ci_full,
       linewidth = 1, lineend = "round"
     ) +
     { if (!is.null(facet_layer)) facet_layer } +
-    scale_colour_manual(values = colour_pal, name = colour_name) +
-    scale_fill_manual(  values = colour_pal, name = colour_name) +
+    scale_colour_manual(values = colour_pal, name = colour_name,
+                         labels = relabel_tracers) +
+    scale_fill_manual(  values = colour_pal, name = colour_name,
+                         labels = relabel_tracers) +
     labs(x        = "Centiloid",
          y        = y_label#,
          #title    = plot_title,
@@ -421,7 +430,8 @@ build_right_panel <- function(snap_df,
     geom_pointrange(position  = position_dodge(width = 3),
                     linewidth = 0.7, size = 0.55, fatten = 3) +
     { if (!is.null(facet_layer)) facet_layer } +
-    scale_colour_manual(values = colour_pal, name = colour_name) +
+    scale_colour_manual(values = colour_pal, name = colour_name,
+                         labels = relabel_tracers) +
     scale_x_continuous(breaks = snap_points, labels = snap_points) +
     labs(x        = "Centiloid",
          y        = paste0(y_label, " (estimate + 95% CI)")#,
@@ -595,11 +605,11 @@ build_scheme_figures <- function(sd, boot_tdrs, full_tdrs) {
 # 8.  LOOP OVER ALL SCHEMES
 # =========================================================================
 
-# for (scheme_name in names(scheme_defs)) {
-#   message("\n=== Scheme: ", scheme_name, " ===")
-#   build_scheme_figures(scheme_defs[[scheme_name]], boot_tdrs, full_tdrs)
-# }
-# message("\nAll scheme figures done.")
+for (scheme_name in names(scheme_defs)) {
+  message("\n=== Scheme: ", scheme_name, " ===")
+  build_scheme_figures(scheme_defs[[scheme_name]], boot_tdrs, full_tdrs)
+}
+message("\nAll scheme figures done.")
 
 # =========================================================================
 # 9.  POOLED TRAJECTORY FIGURES  (wcwm + wc on same panel)
@@ -693,9 +703,9 @@ build_pooled_figures <- function(pooled_boot, pooled_full,
   invisible(NULL)
 }
 
-# message("\n=== Pooled ===")
-# build_pooled_figures(pooled_boot_tdrs, pooled_full_tdrs,
-#                      PROC_COLS, PROC_LABELS, base_dir)
+message("\n=== Pooled ===")
+build_pooled_figures(pooled_boot_tdrs, pooled_full_tdrs,
+                     PROC_COLS, PROC_LABELS, base_dir)
 
 # =========================================================================
 # 10. CUSTOM COMPARISON FIGURES
@@ -870,23 +880,23 @@ run_comparison <- function(cohort_subset, colour_pal, colour_labels,
 # 10a. noadni comparison
 # =========================================================================
 
-# NOADNI_COLS <- c(
-#   pooled = POOLED_COL,
-#   NOADNI = "#0072B2"   # OI blue (was #2166AC)
-# )
-# NOADNI_LABELS <- c(
-#   pooled = "Pooled",
-#   NOADNI = "WISC/OASIS"
-# )
-# 
-# message("\n=== Figure 10a: noadni comparison ===")
-# run_comparison(
-#   cohort_subset    = c("NOADNI"),
-#   colour_pal       = NOADNI_COLS,
-#   colour_labels    = NOADNI_LABELS,
-#   fig_base         = "noadni_comparison",
-#   title_frag_extra = "Pooled vs. Cohort Combinations"
-# )
+NOADNI_COLS <- c(
+  pooled = POOLED_COL,
+  NOADNI = "#0072B2"   # OI blue (was #2166AC)
+)
+NOADNI_LABELS <- c(
+  pooled = "Pooled",
+  NOADNI = "WISC/OASIS"
+)
+
+message("\n=== Figure 10a: noadni comparison ===")
+run_comparison(
+  cohort_subset    = c("NOADNI"),
+  colour_pal       = NOADNI_COLS,
+  colour_labels    = NOADNI_LABELS,
+  fig_base         = "noadni_comparison",
+  title_frag_extra = "Pooled vs. Cohort Combinations"
+)
 
 # =========================================================================
 # 10b. Individual cohort comparison

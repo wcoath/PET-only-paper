@@ -1179,4 +1179,311 @@ run_comparison(
   title_frag_extra = "Pooled vs. Individual Cohorts"
 )
 
+# =========================================================================
+# 12. STRATIFIED-vs-POOLED PER-PARTICIPANT AGREEMENT
+#
+# Purpose: for each amyloid-positive participant, compare the estimated
+# onset age (and its 95% bootstrap CI) obtained from a STRATIFIED model
+# (e.g. cohort-, tracer-, APOE-, or sex-specific) against the estimate
+# from the POOLED model (fit on all data), within the same processing
+# method (proc). Onset estimates are proc-dependent, so the stratified
+# and pooled rows are matched on (proc, orig_subid).
+#
+# Produces, per comparison context:
+#   * Scatter of pooled vs stratified onset age, with y = x identity
+#     line  -> per-participant agreement at a glance.
+#   * Bland-Altman plot: (stratified - pooled) vs mean of the two, with
+#     global mean-difference and +/- 1.96 SD limits-of-agreement lines.
+#   * Paired CI-width scatter: pooled vs stratified 95% CI width, with
+#     y = x line -> does stratification inflate per-participant
+#     uncertainty?
+#   * CI-overlap proportion bar: fraction of participants whose
+#     stratified and pooled 95% CIs overlap, per group (and per facet
+#     cell when a facet layer is supplied).
+#   * Per-participant CSV with both estimates, the signed difference,
+#     both CI widths, a CI-overlap flag and the signed CI gap.
+#
+# This block is self-contained: it reuses build_apos_flag(),
+# restrict_to_apos(), drop_sparse_groups(), theme_sila(), the export
+# helpers and the colour constants already defined above.
+# =========================================================================
+
+#' Build the paired stratified-vs-pooled per-participant table.
+#'
+#' ci_strat_apos : A+-restricted stratified CI rows. Must contain
+#'                 orig_subid, proc, estaget0_full, lower, upper,
+#'                 ci_length, and every column in group_vars.
+#' pooled_ci     : raw pooled CI table (one row per proc x participant).
+#' pooled_full   : raw pooled full_onsets (for the pooled A+ flag).
+#' group_vars    : grouping columns of the stratified side. "proc" must
+#'                 be one of them (the within-participant match axis).
+#'
+#' Returns one row per (group_vars, orig_subid) that is A+ and present
+#' in BOTH the stratified and pooled models, with *_strat / *_pooled
+#' columns plus derived diff / overlap fields. NULL if nothing matches.
+build_vs_pooled_table <- function(ci_strat_apos, pooled_ci, pooled_full,
+                                  group_vars) {
+
+  if (is.null(ci_strat_apos) || nrow(ci_strat_apos) == 0) return(NULL)
+  if (is.null(pooled_ci) || nrow(pooled_ci) == 0) {
+    message("    No pooled CI data — skipping vs-pooled comparison.")
+    return(NULL)
+  }
+  if (!"proc" %in% group_vars) {
+    message("    'proc' not in group_vars — vs-pooled comparison needs ",
+            "a within-participant match axis; skipping.")
+    return(NULL)
+  }
+
+  # Pooled A+ set, matched on proc only (pooled model is not stratified).
+  pooled_apos_flag <- build_apos_flag(pooled_full, "proc")
+  pooled_apos <- restrict_to_apos(pooled_ci, pooled_apos_flag, "proc")
+  if (is.null(pooled_apos) || nrow(pooled_apos) == 0) {
+    message("    No A+ pooled participants — skipping vs-pooled.")
+    return(NULL)
+  }
+
+  strat <- ci_strat_apos %>%
+    dplyr::select(dplyr::all_of(c(group_vars, "orig_subid")),
+                  estaget0_strat  = estaget0_full,
+                  lower_strat     = lower,
+                  upper_strat     = upper,
+                  ci_length_strat = ci_length)
+
+  pooled <- pooled_apos %>%
+    dplyr::select(proc, orig_subid,
+                  estaget0_pooled  = estaget0_full,
+                  lower_pooled     = lower,
+                  upper_pooled     = upper,
+                  ci_length_pooled = ci_length)
+
+  paired <- strat %>%
+    dplyr::inner_join(pooled, by = c("proc", "orig_subid")) %>%
+    dplyr::mutate(
+      onset_diff = estaget0_strat - estaget0_pooled,   # strat - pooled
+      onset_mean = (estaget0_strat + estaget0_pooled) / 2,
+      ci_overlap = pmin(upper_strat, upper_pooled) >=
+                   pmax(lower_strat, lower_pooled),
+      # Signed gap between the two CIs: 0 if they overlap, otherwise the
+      # size of the gap (positive => the intervals are disjoint).
+      ci_gap = pmax(0,
+                    pmax(lower_strat, lower_pooled) -
+                    pmin(upper_strat, upper_pooled))
+    )
+
+  if (nrow(paired) == 0) {
+    message("    No participants present in BOTH stratified and pooled ",
+            "models — skipping vs-pooled.")
+    return(NULL)
+  }
+  paired
+}
+
+#' Safe numeric range: returns c(lo, hi) ignoring NA/Inf, with a sane
+#' fallback if nothing usable is present and a small pad if degenerate.
+.safe_range <- function(x, fallback = c(0, 1)) {
+  x <- x[is.finite(x)]
+  if (length(x) == 0) return(fallback)
+  r <- range(x)
+  if (r[1] == r[2]) r <- r + c(-0.5, 0.5)
+  r
+}
+
+#' Four-panel stratified-vs-pooled figure + overlap summary.
+#'
+#' colour_var  must be one of group_vars (drives colour + the overlap
+#'             bar x-axis).
+#' group_vars  full grouping of the stratified side; the overlap bar is
+#'             aggregated over these so it is correct under faceting.
+#' facet_layer may be NULL.
+#' colour_labels optional named vector / function passed to the colour &
+#'             fill scales (e.g. a PIB->PiB relabeller); NULL => identity.
+build_vs_pooled_figure <- function(paired, colour_var, group_vars,
+                                    colour_pal, colour_name, facet_layer,
+                                    title_extra, colour_labels = NULL) {
+
+  lab_arg <- if (!is.null(colour_labels)) colour_labels else waiver()
+
+  scale_col <- scale_colour_manual(values = colour_pal,
+                                   labels = lab_arg,
+                                   name   = colour_name)
+  scale_fil <- scale_fill_manual(values = colour_pal,
+                                  labels = lab_arg,
+                                  name   = colour_name)
+
+  rng   <- .safe_range(c(paired$estaget0_strat, paired$estaget0_pooled),
+                        fallback = c(ONSET_AGE_MIN, ONSET_AGE_MAX))
+  rng_w <- .safe_range(c(paired$ci_length_strat, paired$ci_length_pooled),
+                        fallback = c(0, MAX_CI_LENGTH))
+
+  # ---- (a) pooled vs stratified onset, identity line --------------------
+  # coord_fixed keeps a true 45-degree reference while remaining
+  # compatible with facets.
+  p_scatter <- ggplot(paired,
+                       aes(x = estaget0_pooled, y = estaget0_strat,
+                           colour = .data[[colour_var]])) +
+    geom_abline(slope = 1, intercept = 0,
+                linetype = "dashed", colour = "grey40") +
+    geom_point(alpha = 0.55, size = 1.2) +
+    { if (!is.null(facet_layer)) facet_layer } +
+    coord_fixed(ratio = 1, xlim = rng, ylim = rng) +
+    scale_col +
+    labs(x = "Pooled-model onset age (years)",
+         y = "Stratified-model onset age (years)",
+         title = paste0("Per-participant onset: stratified vs pooled — ",
+                        title_extra),
+         subtitle = "Each point one A+ participant; dashed line is y = x (perfect agreement)") +
+    theme_sila("bottom")
+
+  # ---- (b) Bland-Altman (global bias + limits of agreement) -------------
+  ba_stats <- paired %>%
+    dplyr::summarise(bias = mean(onset_diff, na.rm = TRUE),
+                     sdv  = sd(onset_diff,  na.rm = TRUE))
+  bias   <- ba_stats$bias
+  sdv    <- if (is.na(ba_stats$sdv)) 0 else ba_stats$sdv
+  loa_lo <- bias - 1.96 * sdv
+  loa_hi <- bias + 1.96 * sdv
+
+  p_ba <- ggplot(paired,
+                  aes(x = onset_mean, y = onset_diff,
+                      colour = .data[[colour_var]])) +
+    geom_hline(yintercept = 0, colour = "grey70") +
+    geom_hline(yintercept = bias, linetype = "solid", colour = "grey30") +
+    geom_hline(yintercept = c(loa_lo, loa_hi),
+               linetype = "dashed", colour = "grey30") +
+    geom_point(alpha = 0.55, size = 1.2) +
+    { if (!is.null(facet_layer)) facet_layer } +
+    scale_col +
+    labs(x = "Mean of stratified & pooled onset age (years)",
+         y = "Stratified \u2212 pooled onset age (years)",
+         title = paste0("Bland\u2013Altman: stratified vs pooled — ",
+                        title_extra),
+         subtitle = sprintf(
+           "Global mean difference %.2f yr; 95%% limits of agreement [%.2f, %.2f] yr",
+           bias, loa_lo, loa_hi)) +
+    theme_sila("bottom")
+
+  # ---- (c) paired CI-width scatter --------------------------------------
+  p_ciw <- ggplot(paired,
+                   aes(x = ci_length_pooled, y = ci_length_strat,
+                       colour = .data[[colour_var]])) +
+    geom_abline(slope = 1, intercept = 0,
+                linetype = "dashed", colour = "grey40") +
+    geom_point(alpha = 0.55, size = 1.2) +
+    { if (!is.null(facet_layer)) facet_layer } +
+    coord_fixed(ratio = 1, xlim = rng_w, ylim = rng_w) +
+    scale_col +
+    labs(x = "Pooled-model 95% CI width (years)",
+         y = "Stratified-model 95% CI width (years)",
+         title = paste0("Per-participant CI width: stratified vs pooled — ",
+                        title_extra),
+         subtitle = "Points above y = x: stratification widens that participant's CI") +
+    theme_sila("bottom")
+
+  # ---- (d) CI-overlap proportion bar ------------------------------------
+  # Aggregated over the FULL grouping so the bar is correct inside each
+  # facet cell (grouping only by colour_var would recycle one value
+  # across all facets).
+  overlap_summary <- paired %>%
+    dplyr::group_by(dplyr::across(dplyr::all_of(group_vars))) %>%
+    dplyr::summarise(
+      n            = dplyr::n(),
+      n_overlap    = sum(ci_overlap, na.rm = TRUE),
+      prop_overlap = n_overlap / n,
+      .groups = "drop"
+    )
+
+  p_ov <- ggplot(overlap_summary,
+                  aes(x = .data[[colour_var]], y = prop_overlap,
+                      fill = .data[[colour_var]])) +
+    geom_col(alpha = 0.85, width = 0.65) +
+    geom_text(aes(label = sprintf("%.0f%%\n(%d/%d)",
+                                  100 * prop_overlap, n_overlap, n)),
+              vjust = -0.25, size = 2.8, colour = "grey20") +
+    { if (!is.null(facet_layer)) facet_layer } +
+    scale_fil +
+    coord_cartesian(ylim = c(0, 1.15)) +
+    scale_y_continuous(labels = function(z) paste0(round(100 * z), "%")) +
+    labs(x = colour_name,
+         y = "Participants with overlapping 95% CIs",
+         title = paste0("Stratified vs pooled 95% CI overlap — ",
+                        title_extra),
+         subtitle = "Fraction of A+ participants whose stratified and pooled 95% CIs intersect") +
+    theme_sila("none")
+
+  fig <- (p_scatter / p_ba / p_ciw / p_ov) +
+    plot_layout(guides = "collect") &
+    theme(legend.position = "bottom")
+
+  list(figure = fig, overlap_summary = overlap_summary)
+}
+
+# =========================================================================
+# 13. RUN STRATIFIED-vs-POOLED COMPARISON (all schemes)
+#
+# Re-derives the same A+-restricted stratified CI table that
+# build_scheme_figures() uses, then matches each participant to their
+# pooled-model estimate (within proc) and emits the agreement figures
+# and a per-participant CSV. Append-only: existing functions unchanged.
+# =========================================================================
+
+export_vs_pooled_csv <- function(paired, fig_suffix, base_dir) {
+  if (is.null(paired) || nrow(paired) == 0) return(invisible(NULL))
+  out_path <- file.path(base_dir,
+    paste0("SILA_onset_ci_vs_pooled_", fig_suffix,
+           apos_mode_filename_suffix(), ".csv"))
+  write.csv(paired, out_path, row.names = FALSE)
+  message("  Saved: ", basename(out_path))
+}
+
+run_vs_pooled_for_scheme <- function(sd, ci_table, full_onsets,
+                                     pooled_ci, pooled_full) {
+
+  ci_df <- ci_table %>% filter(scheme == sd$scheme_name)
+  if (nrow(ci_df) == 0) return(invisible(NULL))
+
+  full_df <- full_onsets %>% filter(scheme == sd$scheme_name)
+  apos_df <- build_apos_flag(full_df, sd$group_vars)
+
+  ci_apos <- restrict_to_apos(ci_df, apos_df, sd$group_vars)
+  ci_apos <- drop_sparse_groups(ci_apos, sd$group_vars)
+  if (nrow(ci_apos) == 0) {
+    message("  vs-pooled '", sd$fig_suffix,
+            "': no A+ participants — skipping.")
+    return(invisible(NULL))
+  }
+
+  paired <- build_vs_pooled_table(ci_apos, pooled_ci, pooled_full,
+                                  sd$group_vars)
+  if (is.null(paired)) return(invisible(NULL))
+
+  facet_lyr <- make_facet_layer(sd)
+
+  res <- build_vs_pooled_figure(
+    paired       = paired,
+    colour_var   = sd$colour_var,
+    group_vars   = sd$group_vars,
+    colour_pal   = sd$colour_pal,
+    colour_name  = sd$colour_name,
+    facet_layer  = facet_lyr,
+    title_extra  = sd$title_extra
+  )
+
+  vw <- if (sd$fig_suffix == "cohort_tracer") 18 else 12
+  vh <- if (sd$fig_suffix == "cohort_tracer") 22 else 18
+  export_plot(res$figure, sd$fig_suffix, "vs_pooled", base_dir,
+              width = vw, height = vh)
+  export_vs_pooled_csv(paired, sd$fig_suffix, base_dir)
+
+  invisible(NULL)
+}
+
+message("\n=== Stratified vs pooled comparison (per scheme) ===")
+for (scheme_name in names(scheme_defs)) {
+  message("\n  --- vs-pooled: ", scheme_name, " ---")
+  run_vs_pooled_for_scheme(scheme_defs[[scheme_name]],
+                           ci_table, full_onsets,
+                           pooled_ci_table, pooled_full_onsets)
+}
+message("\nStratified-vs-pooled comparison done.")
 message("\nAll done. Output written to: ", base_dir)

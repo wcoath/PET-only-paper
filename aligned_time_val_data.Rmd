@@ -1,0 +1,530 @@
+---
+title: "Aligned curves"
+author: "William Coath"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# Set up
+
+```{r paths}
+root_dir = "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper"
+data_dir = paste0(root_dir,"/data")
+out_dir = paste0(root_dir,"/output")
+  
+knitr::opts_knit$set(root.dir = data_dir)
+#colour pallete
+cbbPalette <- c("#E69F00", "#56B4E9", "#009E73","#CC79A7","#D55E00","#999999", "#0072B2","darkgreen","coral1","#000000")
+
+```
+
+### Load in packages
+
+
+```{r packages}
+library(tidyverse)
+library(ggpubr)
+library(gtsummary)
+library(ggpmisc)
+```
+
+
+## Load data
+
+```{r}
+df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_nomcsa.csv')) %>%
+  mutate(proc = factor(proc, levels = c("WC","WCWM"), labels = c("TEMPOS-WC","TEMPOS-COMP")))
+
+
+
+df <- df %>%
+  group_by(participant_id) %>%
+  mutate(tracers = paste(sort(unique(tracer)), collapse = ", ")) %>%
+  ungroup()
+
+df <- df %>%
+  group_by(participant_id,proc) %>%
+  mutate(amy_status = factor(ifelse(any(cl >= 20),"A+","A-"),levels = c("A-","A+"))) %>%
+  ungroup()
+           
+```
+
+
+## import fullsample SILA model and estimates
+
+```{r}
+procs_pooled <- c("wcwm", "wc")
+
+read_pooled_file <- function(proc, file_type, base_dir) {
+  fname <- paste0(proc, "_fulldata_pooled_", file_type, ".csv")
+  fpath <- file.path(base_dir, fname)
+  if (!file.exists(fpath)) {
+    warning(sprintf("Pooled file not found, skipping: %s", fname))
+    return(NULL)
+  }
+  read.csv(fpath) %>% mutate(proc = proc)
+}
+
+pooled_full_tsila <- map_dfr(procs_pooled, read_pooled_file,
+                              file_type = "full_tsila", base_dir = out_dir) %>%
+  mutate(proc = factor(proc, levels = c("wc","wcwm"), labels = c("TEMPOS-WC","TEMPOS-COMP"))) %>%
+  rename(cl=val)
+
+trunc_val_wc <- min(pooled_full_tsila$adtime[pooled_full_tsila$proc=="TEMPOS-WC"])
+trunc_val_comp <- min(pooled_full_tsila$adtime[pooled_full_tsila$proc=="TEMPOS-COMP"])
+
+
+
+pooled_full_onsets <- map_dfr(procs_pooled, read_pooled_file,
+                              file_type = "full_onsets", base_dir = out_dir) %>% 
+  mutate(proc = factor(proc, levels = c("wc","wcwm"), labels = c("TEMPOS-WC","TEMPOS-COMP"))) %>%
+  rename(cl=val, 
+         pet_age=age) %>%
+  mutate(trunc_val = ifelse(proc=="TEMPOS-WC",trunc_val_wc,trunc_val_comp)) %>%
+  mutate(adtime = pet_age-estaget0,
+         truncated = (adtime+dtageref) < trunc_val,
+         adtime = ifelse(truncated, trunc_val+dtageref, adtime))
+
+combined.df <- left_join(pooled_full_onsets,df, by = c("subid","cl","pet_age","proc"))
+
+```
+
+## FULL model aligned
+
+Longitudinal scans only
+
+```{r}
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  group_by(subid) %>%
+  mutate(n_obs = n()) %>%
+  ungroup() %>%
+  filter(n_obs>1) %>%
+  ggplot(aes(x=pet_age,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  #geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.25, aes(shape = truncated)) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  #geom_line(data = pooled_full_tsila %>%
+   # filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_x_continuous(breaks = seq(50,90,10)) +
+  labs(y = "CL", x = "Age at scan (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_spaghetti_long.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  group_by(subid) %>%
+  mutate(n_obs = n()) %>%
+  ungroup() %>%
+  filter(n_obs>1) %>%
+  ggplot(aes(x=adtime,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.25, aes(shape = truncated)) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  geom_line(data = pooled_full_tsila %>%
+    filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_x_continuous(breaks = c(-33, seq(0,50,10)), labels = c("A-", "0", "10", "20", "30","40", "50")) +
+  labs(y = "CL", x = "Amyloid time (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_aligned_time_val_long.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+```
+
+Longitudinal scans only
+
+```{r}
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  ggplot(aes(x=pet_age,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  #geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.25, aes(shape = truncated)) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  #geom_line(data = pooled_full_tsila %>%
+   # filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_x_continuous(breaks = seq(50,90,10)) +
+  labs(y = "CL", x = "Age at scan (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_spaghetti.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  ggplot(aes(x=adtime,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.25, aes(shape = truncated)) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  geom_line(data = pooled_full_tsila %>%
+    filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_x_continuous(breaks = c(-33, seq(0,50,10)), labels = c("A-", "0", "10", "20", "30","40", "50")) +
+  labs(y = "CL", x = "Amyloid time (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_aligned_time_val.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+```
+
+
+## Grid of paired plots per cohort x tracers, for each processing method
+
+For every processing method (`proc`), build a large grid: one row per
+`cohort` x `tracers` combination, with the `cl` vs `pet_age` spaghetti plot
+on the left and the aligned `cl` vs `adtime` plot (with the pooled SILA
+model curve overlaid) on the right. Points are coloured by `tracers`, and
+the model line is drawn in black so it does not clash with the coloured
+points.
+
+```{r grid-paired-by-proc, fig.width=14, fig.height=40}
+
+library(patchwork)
+
+min(combined.df$cl)
+max(combined.df$cl)
+min(combined.df$pet_age)
+max(combined.df$pet_age)
+# Colour used for the pooled SILA model curve. Black contrasts cleanly
+# against every hue in cbbPalette (which are all saturated colours), so it
+# never clashes with the tracer-coloured points.
+model_line_col <- "#000000"
+
+# Fixed colour assignment per tracer. The names must match the values in
+# combined.df$tracer exactly. Because this vector is *named*, ggplot maps
+# each tracer to its own colour regardless of which tracers happen to be
+# present in a given cohort x tracers panel, so colours no longer reset
+# row to row.
+tracer_levels <- c("FBP", "PiB", "FBB", "NAV4694")
+
+# Aligned with the other script's TRACER_COLS so FBP/PiB/FBB are identical
+# across both. NAV4694 is not used in the other script, so it gets its own
+# distinct colour (a blue from cbbPalette) that does not clash with the
+# pink/orange/green of the other three.
+tracer_cols <- c(FBP     = "#CC79A7",
+                 PiB     = "#E69F00",
+                 FBB     = "#009E73",
+                 NAV4694 = "#0072B2")
+
+# Lock the factor levels so the legend order is stable and the scale knows
+# the full set of tracers even when a panel is missing some of them.
+combined.df <- combined.df %>%
+  mutate(tracer = factor(tracer, levels = tracer_levels))
+
+# Shared theme so both panels in a pair match the rest of the document.
+grid_theme <- theme_minimal() +
+  theme(axis.text = element_text(size = 11),
+        axis.title = element_text(size = 12),
+        plot.title = element_text(size = 12, hjust = 0.5, face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size = 10),
+        #legend.position = "bottom",
+        legend.background = element_rect(fill = NA, colour = "grey"),
+        panel.border = element_rect(colour = "black", fill = NA,
+                                    linewidth = 0.5),
+        strip.text = element_text(size = 11, hjust = 0.5))
+
+# Helper: place a legend INSIDE the panel, anchored to the bottom-right
+# data region. The y anchor is lifted to 0.05 (not 0.02) so the legend box
+# clears the panel border / x-axis on the bottom row of the grid instead
+# of appearing to sit under the axis. Works on both ggplot2 >= 3.5.0
+# ("inside" + legend.position.inside) and older versions (numeric pos).
+inside_legend_theme <- function() {
+  common <- theme(
+    legend.justification = c(1, 0),
+    legend.background = element_rect(fill = "white", colour = "grey"),
+    legend.key = element_rect(fill = "white", colour = NA),
+    legend.margin = margin(3, 5, 3, 5),
+    legend.key.size = unit(0.8, "lines"),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8))
+  if (utils::packageVersion("ggplot2") >= "3.5.0") {
+    common +
+      theme(legend.position = "inside",
+            legend.position.inside = c(0.98, 0.05))
+  } else {
+    common +
+      theme(legend.position = c(0.98, 0.05))
+  }
+}
+
+# Build the left (spaghetti) panel for one cohort x tracers subset.
+make_spaghetti_panel <- function(dat, panel_title) {
+  ggplot(dat, aes(x = pet_age, y = cl)) +
+    geom_hline(yintercept = 20, linetype = "dashed", col = "grey") +
+    geom_point(alpha = 0.45, aes(colour = tracer)) +
+    geom_line(aes(group = subid), alpha = 0.15) +
+    #scale_shape_manual(values = c(16, 1), name = "Truncated",
+    #                   labels = c("No", "Yes")) +
+    scale_color_manual(values = tracer_cols, name = "Tracer",
+                       drop = TRUE) +
+    scale_y_continuous(limits = c(-60,220), breaks = seq(-50,200,50)) +
+    scale_x_continuous(breaks = seq(50, 90, 10), limits = c(40,100)) +
+    labs(y = "CL", x = "Age at scan (years)",
+         title = paste0(panel_title, " - by age")) +
+    grid_theme +
+    theme(legend.position = "none")
+}
+
+# Build the right (aligned) panel for one cohort x tracers subset.
+# model_dat is the matching pooled SILA curve for this processing method.
+make_aligned_panel <- function(dat, model_dat, panel_title) {
+  ggplot(dat, aes(x = adtime, y = cl)) +
+    geom_hline(yintercept = 20, linetype = "dashed", col = "grey") +
+    geom_vline(xintercept = 0, linetype = "dashed", col = "grey") +
+    geom_point(alpha = 0.45, aes(colour = tracer)) +
+    geom_line(aes(group = subid), alpha = 0.15) +
+    geom_line(data = model_dat, mapping = aes(x = adtime, y = cl),
+              col = model_line_col, linewidth = 0.5, inherit.aes = FALSE) +
+    #scale_shape_manual(values = c(16, 1), name = "Truncated",
+    #                   labels = c("No", "Yes")) +
+    scale_color_manual(values = tracer_cols, name = "Tracer",
+                       drop = TRUE) +
+    scale_y_continuous(limits = c(-60,220), breaks = seq(-50,200,50)) +
+    scale_x_continuous(breaks = c(-33, seq(0, 50, 10)),
+                       labels = c("A-", "0", "10", "20", "30", "40", "50"), limits = c(-50,60)) +
+    labs(y = "CL", x = "Amyloid time (years)",
+         title = paste0(panel_title, " - aligned")) +
+    grid_theme + 
+    inside_legend_theme()
+}
+
+# One processing method at a time.
+for (this_proc in levels(combined.df$proc)) {
+
+  proc_df <- combined.df %>% filter(proc == this_proc)
+
+  # Skip a processing method with no data (e.g. if a pooled file was missing).
+  if (nrow(proc_df) == 0) {
+    warning(sprintf("No combined data for proc '%s', skipping grid.",
+                    this_proc))
+    next
+  }
+
+  model_df <- pooled_full_tsila %>% filter(proc == this_proc)
+
+  # All cohort x tracers combinations present for this method, ordered so
+  # the grid reads predictably (cohort, then tracers within cohort).
+  combos <- proc_df %>%
+    distinct(cohort, tracers) %>%
+    arrange(cohort, tracers)
+
+  # Build the left/right pair for every combo and collect into one list,
+  # ordered left, right, left, right, ... so patchwork lays them out as a
+  # 2-column grid with one combo per row.
+  panel_list <- list()
+  for (i in seq_len(nrow(combos))) {
+    this_cohort  <- combos$cohort[i]
+    this_tracers <- combos$tracers[i]
+
+    sub <- proc_df %>%
+      filter(cohort == this_cohort, tracers == this_tracers)
+
+    if (nrow(sub) == 0) next
+
+    panel_title <- paste0(this_cohort, " | ", this_tracers)
+
+    panel_list[[length(panel_list) + 1]] <-
+      make_spaghetti_panel(sub, panel_title)
+    panel_list[[length(panel_list) + 1]] <-
+      make_aligned_panel(sub, model_df, panel_title)
+  }
+
+  if (length(panel_list) == 0) {
+    warning(sprintf("No cohort x tracers panels for proc '%s'.", this_proc))
+    next
+  }
+
+  n_rows <- length(panel_list) / 2
+
+  # NOTE: do NOT add `+ theme(legend.position = ...)` here. Adding a theme
+  # to the patchwork object propagates it to every panel and overrides the
+  # per-panel `legend.position = "inside"` set by inside_legend_theme(),
+  # which is what pushed the legend below the plot area. Each panel already
+  # controls its own legend (spaghetti = none, aligned = inside), so the
+  # patchwork is assembled without any legend theming.
+  grid_plot <- wrap_plots(panel_list, ncol = 2)
+
+  # File name made safe for the processing method label.
+  proc_tag <- gsub("[^A-Za-z0-9]+", "-", this_proc)
+  out_file <- paste0(out_dir, "/AMY-", proc_tag,
+                     "_cohort-x-tracers_paired_grid.png")
+
+  # Height scales with the number of rows so each pair stays legible.
+  png(out_file, res = 300, units = "in",
+      width = 14, height = max(5, 4.2 * n_rows))
+  print(grid_plot)
+  dev.off()
+
+  # Also render inline in the knitted document.
+  print(grid_plot)
+}
+
+```
+
+
+## By-cohort variants: single-tracer-only and multi-tracer-only
+
+Two further sets of grids, again one paired (spaghetti | aligned) row per
+**cohort** (not per cohort x tracers), points coloured by `tracer` as usual:
+
+1. **Single-tracer only** -- keep participants whose `tracers` is exactly one
+   of the four single tracers (`"FBP"`, `"PiB"`, `"FBB"`, `"NAV4694"`),
+   i.e. drop every multi-tracer combination.
+2. **Multi-tracer only** -- the complement: keep only participants whose
+   `tracers` contains more than one tracer (the multi-tracer trajectories).
+
+```{r grid-by-cohort-tracer-subsets, fig.width=14, fig.height=40}
+
+# The single-tracer labels are exactly the four tracer levels. Anything in
+# `tracers` that is not one of these is a multi-tracer combination (it is
+# the comma-collapsed string built earlier, e.g. "FBP, PiB").
+single_tracer_labels <- tracer_levels
+
+# Reusable: build and save a by-cohort paired grid for one processing
+# method, given an already-subset data frame (proc_df) and a tag used in
+# the output file name and the warnings.
+build_by_cohort_grid <- function(proc_df, model_df, this_proc, variant_tag) {
+
+  if (nrow(proc_df) == 0) {
+    warning(sprintf("No data for proc '%s' (%s), skipping grid.",
+                     this_proc, variant_tag))
+    return(invisible(NULL))
+  }
+
+  # One row per cohort, ordered for a predictable read.
+  cohorts <- proc_df %>%
+    distinct(cohort) %>%
+    arrange(cohort) %>%
+    pull(cohort)
+
+  panel_list <- list()
+  for (this_cohort in cohorts) {
+    sub <- proc_df %>% filter(cohort == this_cohort)
+    if (nrow(sub) == 0) next
+
+    panel_title <- as.character(this_cohort)
+
+    panel_list[[length(panel_list) + 1]] <-
+      make_spaghetti_panel(sub, panel_title)
+    panel_list[[length(panel_list) + 1]] <-
+      make_aligned_panel(sub, model_df, panel_title)
+  }
+
+  if (length(panel_list) == 0) {
+    warning(sprintf("No cohort panels for proc '%s' (%s).",
+                     this_proc, variant_tag))
+    return(invisible(NULL))
+  }
+
+  n_rows <- length(panel_list) / 2
+
+  grid_plot <- wrap_plots(panel_list, ncol = 2)
+
+  proc_tag <- gsub("[^A-Za-z0-9]+", "-", this_proc)
+  out_file <- paste0(out_dir, "/AMY-", proc_tag,
+                     "_by-cohort_", variant_tag, "_paired_grid.png")
+
+  png(out_file, res = 300, units = "in",
+      width = 14, height = max(5, 4.2 * n_rows))
+  print(grid_plot)
+  dev.off()
+
+  print(grid_plot)
+  invisible(NULL)
+}
+
+# One processing method at a time, producing both variants.
+for (this_proc in levels(combined.df$proc)) {
+
+  proc_df <- combined.df %>% filter(proc == this_proc)
+  if (nrow(proc_df) == 0) {
+    warning(sprintf("No combined data for proc '%s', skipping.", this_proc))
+    next
+  }
+
+  model_df <- pooled_full_tsila %>% filter(proc == this_proc)
+
+  # 1) Single-tracer only: tracers is exactly one of the four single labels.
+  single_df <- proc_df %>%
+    filter(tracers %in% single_tracer_labels)
+  build_by_cohort_grid(single_df, model_df, this_proc, "single-tracer")
+
+  # 2) Multi-tracer only: the complement (tracers is a multi-tracer combo).
+  multi_df <- proc_df %>%
+    filter(!(tracers %in% single_tracer_labels))
+  build_by_cohort_grid(multi_df, model_df, this_proc, "multi-tracer")
+}
+
+```
+
+
+

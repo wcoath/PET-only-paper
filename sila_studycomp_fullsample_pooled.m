@@ -5,7 +5,7 @@ function sila_studycomp_fullsample_pooled()
 addpath('G:/Team/Betthauser_LAB/Analyses/wcoath/projects/MRguided_SILA/scripts/SILA-AD-Biomarker-main')
 
 %load dataset
-t = readtable('G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data/MR-free_suvr_cl_combined_full_adjustment_studycomparison.csv');
+t = readtable('G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data/MR-free_suvr_cl_combined_full_adjustment_studycomparison_demog.csv');
 t = t(:,{'subid', 'pet_age', 'cl', 'tracer','cohort','proc'}); 
 % rename columns
 t = renamevars(t, 'pet_age', 'age');
