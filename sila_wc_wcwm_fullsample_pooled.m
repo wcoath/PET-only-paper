@@ -12,8 +12,6 @@ t = renamevars(t, 'pet_age', 'age');
 t = renamevars(t, 'cl', 'val');
 wc   = t(strcmp(t.proc, 'WC'),   :);
 wcwm   = t(strcmp(t.proc, 'WCWM'),   :);
-% wc_nomcsa = wc(~strcmp(wc.cohort, 'MCSA'), :);
-% wcwm_nomcsa = wcwm(~strcmp(wcwm.cohort, 'MCSA'), :);
 cp = 20;
 
 [tsila_wc,tdrs_wc] = SILA(wc.age,wc.val,wc.subid,0.25,cp,200);

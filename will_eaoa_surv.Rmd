@@ -1,0 +1,1309 @@
+---
+title: "Pooled EAOA Survival Analyses"
+author: "Hailey Bruzzone"
+date: "2026-06-15"
+output: pdf_document
+---
+
+## Survival Analyses Corresponding to EAOA Bootstrap Estimates 
+
+Here we aim to incorporate the bootstrapped CIs into downstream inferential analyses.  We do so by using common survival techniques which are able to account to left truncation, interval censoring, and right censoring.  All of these mechanisms will be crucial to account for in our analyses.  
+
+In standard survival analyses which are concern with right censored (unobserved) events, we generally encode `start_time` as the age of enrollment and `end_time` as either an exact observed event time or the time of censoring (either due to study termination, dropout, of LTFU).  In interval-censored scenarios which are common in observational study designs, `start_time` is generally encoded as the last observed age where the outcome of interest was absent and `end_time` is encoded as the first observed age where the outcomes of interest was present. 
+
+Here we leverage the CIs surrounding estimated amyloid onset age (EAOA) as our event window in an interval-censored setting.  The lower bound of the CIs represent the earliest onset age with 95% confidence, used as our `start_time` while the upper bound represents the latest onset age with 95% confidence, used as our `end_time`.  However, we do not use the point estimates or CIs to extrapolate beyond the observed data.  That it, for cases who are right censored (i.e., <20CL by last appointment) we still consider them to have unobserved event times even though there exists a SILA-estimated EAOA and 95% CI beyond the last observed A- age.  `event` is encoded as 1 if the participant was observed A+ ($\geq 20$ CL) by last appointment and 0 else.  
+
+```{r new,echo=FALSE}
+## =============================================================================
+## Amyloid Positivity Timing: Extended Survival Analysis
+## =============================================================================
+## Builds on existing pipeline. Adds:
+##   1. Diagnostics on bootstrap interval widths (informative censoring check)
+##   2. Age-at-entry covariate
+##   3. Primary multivariable AFT model with APOE4 x sex interaction
+##   . Influence diagnostics
+##   7. Pairwise log-rank test helper function
+## =============================================================================
+
+library(survival)
+library(ggsurvfit)
+library(icenReg)
+library(interval)
+library(dplyr)
+library(ggplot2)
+library(dunn.test)
+
+
+
+dat <- read.csv("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data/wcwm_pooled_survival_dataset_ADI_CDR.csv") %>%
+  select(-last_global_cdr, -last_cdr_age_diff)
+
+cdr_dat <- read.csv("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data/wcwm_pooled_survival_dataset_ADI_CDR.csv")
+```
+
+To make sure there aren't any structural biases in CDR scores (i.e., one cohort heavily over-represents one level of Global CDR), we check differences in ages between last scan and last CDR recorded.  We also look at levels of CDR as they relate to EAOA estimates. 
+
+```{r cdr bias check,echo=FALSE}
+ggplot(cdr_dat,aes(x=last_cdr_age_diff,color=cohort)) + 
+  geom_density() + 
+  labs(x="Last CDR Age - Last Scan Age",
+       y="Density",
+       color="Cohort") + 
+  theme_bw() + 
+  scale_color_brewer(palette="Set1")
+
+ggplot(cdr_dat,aes(x=last_cdr_age_diff,color=cohort)) + 
+  geom_boxplot() + 
+  coord_flip() + 
+  labs(x="Last CDR Age - Last Scan Age",
+       color="Cohort") + 
+  theme_bw() + 
+  scale_color_brewer(palette="Set1")
+
+ggplot(cdr_dat %>% filter(!is.na(last_global_cdr)),
+       aes(x=last_cdr_age_diff,color=factor(last_global_cdr))) + 
+  geom_boxplot() + 
+  geom_vline(xintercept = 2) + 
+  geom_vline(xintercept = -2) + 
+  coord_flip() + 
+  labs(x="Last CDR Age - Last Scan Age",
+       color="Last Global CDR") + 
+  theme_bw() + 
+  scale_color_brewer(palette="Set1")
+
+ggplot(cdr_dat %>% filter(!is.na(last_global_cdr)),
+       aes(x=boot_mean_estaget0,color=factor(last_global_cdr))) + 
+  geom_boxplot() + 
+  coord_flip() + 
+  labs(x="Last CDR Age - Last Scan Age",
+       color="Last Global CDR") + 
+  theme_bw() + 
+  scale_color_brewer(palette="Set1")
+
+ggplot(cdr_dat %>% filter(!is.na(last_global_cdr)),
+       aes(x=last_cdr_age_diff,y=boot_mean_estaget0)) + 
+  geom_point() + 
+  labs(x="(Last CDR Age - Last Scan Age)",
+       y = "Mean EAOA") + 
+  theme_bw() 
+
+cdr_dat <- cdr_dat %>% filter(abs(last_cdr_age_diff)<2) # 63 obs dropped 
+```
+
+Because covariate effects are of interest to downstream analyses and the particular relationship between risk of becoming A+ and demographic / genetic variables is our primary concern, we look at multiple covariates as potential predictors.  These include: 
+
+- Sex: categorical
+- APOE genotype: categorical
+- APOE-e4 count: categorical
+- APOE-e4 Positivity: binary
+
+Among these predictors there are 55 (1.5%) missing APOE genotype and 1 (0.02%) missing sex.  We also consider age of enrollment as a primary predictor to try and better disentangle aging effects from biomarker-related timing effects. 
+
+ 
+
+
+```{r clean data}
+## -----------------------------------------------------------------------
+## 0. Data prep
+## -----------------------------------------------------------------------
+surv.dat <- dat %>%
+  group_by(participant_id) %>%
+  mutate(
+    start_time = ifelse(amy_status_last == "positive", boot_lower_estaget0, last_age),
+    end_time   = ifelse(amy_status_last == "positive", boot_upper_estaget0, Inf),
+    event      = ifelse(amy_status_last == "positive", 1, 0),
+    tracer = factor(tracer,levels=c("FBP", "PiB","FBB","NAV4694")),
+    cohort = factor(cohort,levels=c("ADNI","OASIS","WISC")),
+    ## interval width, for diagnostics below (Inf for right-censored -> NA)
+    interval_width = ifelse(is.finite(end_time), end_time - start_time, NA_real_)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    sex           = factor(sex, levels = c("Male", "Female")),
+    apoe4_status  = factor(apoe4_status, levels = c("noncarrier", "carrier")),
+    e4_count = factor(ifelse(apoe_geno=="e4e4",2,
+                             ifelse(!grepl("e4",apoe_geno),0,1))),
+    apoe_geno     = factor(apoe_geno, levels = c("e3e3","e4e4","e3e4","e2e4","e2e3","e2e2"))
+  ) %>% 
+    left_join(cdr_dat %>% distinct(participant_id,last_global_cdr,last_cdr_age_diff),
+              by="participant_id",
+              relationship="one-to-one")
+```
+
+### Interval inference 
+
+Here we check whether interval width varies systematically by cohort/tracer after harmonization and centralized processing. If it does, cohort/tracer "effects" in the survival model may partly reflect measurement density/precision differences rather than true differences in amyloid timing.
+
+There are subtle nuances encapsulated in these analyses such that certain tracers are represented in only a single cohort or the number of observations of a certain tracer may be quite low and subject to greater variability.  
+
+         FBB  FBP NAV4694  PiB
+  ADNI   368 1221       0   78
+  OASIS    0  324       0  722
+  WISC     0   51      22  801
+  
+For example, we see that there are only 22 participants scanned with NAV4694 and only in the WISC cohort, so we cannot disentangle cohort / tracer difference here for NAV4694 because there is no other cohort that uses NAV4694.  This is also the case for FBB even though there are more cases of it in ADNI. 
+
+Moreover, we look at these relationships only in those observed A+ since we are only considering their EAOA intervals / 95% CIs valid due to SILA's backward-predictive nature.  
+
+```{r interval inference}
+## -----------------------------------------------------------------------
+## 1. Diagnostics on bootstrap interval widths
+## -----------------------------------------------------------------------
+interval_summary_cohort <- surv.dat %>%
+  filter(event == 1) %>%
+  group_by(cohort) %>%
+  summarise(
+    n = n(),
+    median_width = median(interval_width, na.rm = TRUE),
+    iqr_low  = quantile(interval_width, .25, na.rm = TRUE),
+    iqr_high = quantile(interval_width, .75, na.rm = TRUE),
+    max_width = max(interval_width, na.rm = TRUE)
+  )
+#   cohort     n median_width iqr_low iqr_high max_width
+#   <chr>  <int>        <dbl>   <dbl>    <dbl>     <dbl>
+# 1 ADNI     847        1.16    0.650     1.70      4.74
+# 2 OASIS    340        0.833   0.529     1.33      4.01
+# 3 WISC     241        0.865   0.520     1.32      3.4 
+
+interval_summary_tracer <- surv.dat %>%
+  filter(event == 1) %>%
+  group_by(tracer) %>%
+  summarise(
+    n = n(),
+    median_width = median(interval_width, na.rm = TRUE),
+    iqr_low  = quantile(interval_width, .25, na.rm = TRUE),
+    iqr_high = quantile(interval_width, .75, na.rm = TRUE)
+  )
+
+#   tracer      n median_width iqr_low iqr_high
+#   <chr>   <int>        <dbl>   <dbl>    <dbl>
+# 1 FBB       129        1.04    0.600    1.47 
+# 2 FBP       785        1.11    0.620    1.67 
+# 3 NAV4694     2        0.852   0.826    0.879
+# 4 PiB       512        0.890   0.555    1.38 
+
+## Look at tracer x cohort since there are some tracers only used in 1 cohort 
+interval_summary_tracer_cohort <- surv.dat %>%
+  filter(event == 1) %>%
+  group_by(tracer,cohort) %>%
+  summarise(
+    n = n(),
+    median_width = median(interval_width, na.rm = TRUE),
+    iqr_low  = quantile(interval_width, .25, na.rm = TRUE),
+    iqr_high = quantile(interval_width, .75, na.rm = TRUE)
+  )
+#   cohort tracer      n median_width iqr_low iqr_high
+#   <chr>  <chr>   <int>        <dbl>   <dbl>    <dbl>
+# 1 ADNI   FBB       129        1.04    0.600    1.47 
+# 2 ADNI   FBP       666        1.18    0.646    1.74 
+# 3 ADNI   PiB        52        1.28    0.746    1.69 
+# 4 OASIS  FBP       116        0.825   0.49     1.24 
+# 5 OASIS  PiB       224        0.838   0.550    1.35 
+# 6 WISC   FBP         3        1.56    0.958    1.76 
+# 7 WISC   NAV4694     2        0.852   0.826    0.879
+# 8 WISC   PiB       236        0.863   0.518    1.32
+
+#   tracer  cohort     n median_width iqr_low iqr_high
+#   <chr>   <chr>  <int>        <dbl>   <dbl>    <dbl>
+# 1 FBB     ADNI     129        1.04    0.600    1.47 
+# 2 FBP     ADNI     666        1.18    0.646    1.74 
+# 3 FBP     OASIS    116        0.825   0.49     1.24 
+# 4 FBP     WISC       3        1.56    0.958    1.76 
+# 5 NAV4694 WISC       2        0.852   0.826    0.879
+# 6 PiB     ADNI      52        1.28    0.746    1.69 
+# 7 PiB     OASIS    224        0.838   0.550    1.35 
+# 8 PiB     WISC     236        0.863   0.518    1.32
+```
+
+Here we use Dunn Tests to examine whether distributional differences exist between tracers and cohorts and visualize them accordingly.  
+
+```{r dunn tests}
+## Formal test: does interval width differ by cohort? (Dunn Test for multiple comparisons)
+dunn_width_cohort <- dunn.test(surv.dat[surv.dat$event == 1, ]$interval_width,
+                               surv.dat[surv.dat$event == 1, ]$cohort,
+                               method="bh")
+# Kruskal-Wallis chi-squared = 51.2392, df = 2, p-value = 0
+# 
+# 
+#                     Dunn's Pairwise Comparison of x by group                    
+#                               (Benjamini-Hochberg)                              
+# 
+# Col Mean-│
+# Row Mean │       ADNI      OASIS
+# ─────────┼──────────────────────
+#    OASIS │   6.044243
+#          │     0.0000*
+#          │
+#     WISC │   5.233699  -0.070686
+#          │     0.0000*    0.4718 
+
+dunn_width_tracer <- dunn.test(surv.dat[surv.dat$event == 1, ]$interval_width,
+                               surv.dat[surv.dat$event == 1, ]$tracer,
+                               method="bh")
+# Kruskal-Wallis chi-squared = 23.0093, df = 3, p-value = 0
+# 
+# 
+#                     Dunn's Pairwise Comparison of x by group                    
+#                               (Benjamini-Hochberg)                              
+# 
+# Col Mean-│
+# Row Mean │        FBB        FBP    NAV4694
+# ─────────┼─────────────────────────────────
+#      FBP │  -1.310695
+#          │     0.1900 
+#          │
+#  NAV4694 │   0.378203   0.556515
+#          │     0.4232     0.4334 
+#          │
+#      PiB │   1.490069   4.776101  -0.173189
+#          │     0.2043     0.0000*    0.4313
+```
+
+```{r dunn width interactions,echo=FALSE}
+dunn_width_tracer_adni <- dunn.test(surv.dat[surv.dat$event == 1 & surv.dat$cohort=="ADNI", ]$interval_width,
+                               surv.dat[surv.dat$event == 1 & surv.dat$cohort=="ADNI", ]$tracer,
+                               method="bh")
+
+dunn_width_tracer_wisc <- dunn.test(surv.dat[surv.dat$event == 1 & surv.dat$cohort=="WISC", ]$interval_width,
+                               surv.dat[surv.dat$event == 1 & surv.dat$cohort=="WISC", ]$tracer,
+                               method="bh")
+
+kw_width_tracer_oasis <- kruskal.test(surv.dat[surv.dat$event == 1 & surv.dat$cohort=="OASIS", ]$interval_width,
+                               surv.dat[surv.dat$event == 1 & surv.dat$cohort=="OASIS", ]$tracer)
+
+dunn_width_cohort_pib <- dunn.test(surv.dat[surv.dat$event == 1 & surv.dat$tracer=="PiB", ]$interval_width,
+                               surv.dat[surv.dat$event == 1 & surv.dat$tracer=="PiB", ]$cohort,
+                               method="bh")
+
+dunn_width_cohort_fbp <- dunn.test(surv.dat[surv.dat$event == 1 & surv.dat$tracer=="FBP", ]$interval_width,
+                               surv.dat[surv.dat$event == 1 & surv.dat$tracer=="FBP", ]$cohort,
+                               method="bh")
+
+dunn_width_tracer_wisc <- dunn.test(surv.dat[surv.dat$event == 1 & surv.dat$cohort=="WISC", ]$interval_width,
+                               surv.dat[surv.dat$event == 1 & surv.dat$cohort=="WISC", ]$tracer,
+                               method="bh")
+
+kw_width_tracer_oasis <- kruskal.test(surv.dat[surv.dat$event == 1 & surv.dat$cohort=="OASIS", ]$interval_width,
+                               surv.dat[surv.dat$event == 1 & surv.dat$cohort=="OASIS", ]$tracer)
+```
+
+```{r dunn visual,echo=FALSE,out.width="75%",fig.align='center'}
+## Visual check
+ggplot(surv.dat[surv.dat$event == 1, ], aes(x = cohort, y = interval_width)) +
+  geom_boxplot() +
+  labs(title = "Bootstrap Interval Width by Cohort",
+       y = "Interval Width (Years)", x = "Cohort") +
+  theme_bw()
+
+ggplot(surv.dat[surv.dat$event == 1, ], aes(x = tracer, y = interval_width)) +
+  geom_boxplot() +
+  labs(title = "Bootstrap Interval Width by Tracer",
+       y = "Interval Width (Years)", x = "Tracer") +
+  theme_bw()
+
+ggplot(surv.dat[surv.dat$event == 1, ], aes(x = cohort, y = interval_width,fill=tracer)) +
+  geom_boxplot() +
+  labs(title = "Bootstrap Interval Width by Tracer x Cohort",
+       y = "Interval Width (Years)", x = "Cohort",fill="Tracer") +
+  theme_bw() + 
+  scale_fill_brewer(palette="Set1")
+
+ggplot(surv.dat[surv.dat$event == 1, ], aes(x = tracer, y = interval_width,fill=cohort)) +
+  geom_boxplot() +
+  labs(title = "Bootstrap Interval Width by Tracer x Cohort",
+       y = "Interval Width (Years)", x = "Tracer", fill="Cohort") +
+  theme_bw() + 
+  scale_fill_brewer(palette="Set1")
+```
+
+Because cohort and tracer differences appear to be present, we choose to report it explicitly in methods/limitations.  For differences in tracers with relatively small instances (NAV4694, FBP in WISC), we choose to retain these observations without intervention since the frequencies are so small.  However, cohort / tracer variables may need to be included in downstream analyses either as covariates or as a means of stratification. Cohort effects should be interpreted cautiously / as a covariate rather than a substantive finding.
+
+### Logrank Tests for Interval-censored Data
+
+Here we test whether the A- survival distributions differ between different levels of our covariates of interest.  This is alinged with Kaplan Meier curves and generally regarded to be a sufficient way of testing whether visual differences we see in the curves are statistically significant.  
+
+```{r survival,echo=FALSE}
+overall_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ 1,
+                            data=surv.dat)
+
+cohort_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ cohort,
+                            data=surv.dat)
+
+cohort_e3e3_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ cohort,
+                               data=surv.dat[surv.dat$apoe_geno=="e3e3",])
+
+cohort_cdr0_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ cohort,
+                               data=surv.dat[which(surv.dat$last_global_cdr == 0),])
+
+cohort_e3e3_cdr0_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ cohort,
+                                    data=surv.dat[surv.dat$apoe_geno=="e3e3"&
+                                                  which(surv.dat$last_global_cdr == 0),])
+logrank_cohort <- ictest(
+  Surv(start_time, end_time, type = "interval2") ~ cohort,
+  data = surv.dat
+)
+
+logrank_cohort_e3e3 <- ictest(
+  Surv(start_time, end_time, type = "interval2") ~ cohort,
+  data = surv.dat[surv.dat$apoe_geno=="e3e3",]
+)
+
+logrank_cohort_cdr0 <- ictest(
+  Surv(start_time, end_time, type = "interval2") ~ cohort,
+  data = surv.dat[which(surv.dat$last_global_cdr == 0),]
+) # p = 0.150
+
+logrank_cohort_e3e3_cdr0 <- ictest(
+  Surv(start_time, end_time, type = "interval2") ~ cohort,
+  data = surv.dat[surv.dat$apoe_geno=="e3e3"&
+                  which(surv.dat$last_global_cdr == 0),]
+) # p = 0.868
+
+
+
+# logrank_cohort_e3e3_wisc_oasis <- ictest(
+#   Surv(start_time, end_time, type = "interval2") ~ cohort,
+#   data = surv.dat[surv.dat$apoe_geno=="e3e3"&surv.dat$cohort!="ADNI",]
+# )
+# 
+# logrank_cohort_e3e3_wisc_adni <- ictest(
+#   Surv(start_time, end_time, type = "interval2") ~ cohort,
+#   data = surv.dat[surv.dat$apoe_geno=="e3e3"&surv.dat$cohort!="OASIS",]
+# )
+# 
+# logrank_cohort_e3e3_oasis_adni <- ictest(
+#   Surv(start_time, end_time, type = "interval2") ~ cohort,
+#   data = surv.dat[surv.dat$apoe_geno=="e3e3"&surv.dat$cohort!="WISC",]
+# )
+# 
+# logrank_cohort_e3e3_pvalues <- c(logrank_cohort_e3e3_wisc_oasis$p.values[1],
+#                                  logrank_cohort_e3e3_wisc_adni$p.values[1],
+#                                  logrank_cohort_e3e3_oasis_adni$p.values[1])
+# 
+# logrank_cohort_e3e3_pvalues_adj <- p.adjust(logrank_cohort_e3e3_pvalues,
+#                                             method="BH")
+
+tracer_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ tracer,
+                            data=surv.dat)
+
+tracer_cdr0_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ tracer,
+                               data=surv.dat[which(surv.dat$last_global_cdr == 0),])
+
+logrank_tracer <- ictest(
+  Surv(start_time, end_time, type = "interval2") ~ tracer,
+  data = surv.dat
+) # p = 
+
+logrank_tracer_cdr0 <- ictest(
+  Surv(start_time, end_time, type = "interval2") ~ tracer,
+  data = surv.dat[which(surv.dat$last_global_cdr == 0),]
+) # p = 
+
+logrank_apoe <- ictest(
+  Surv(start_time, end_time, type = "interval2") ~ apoe_geno,
+  data = surv.dat
+)
+
+sex_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ sex,
+                            data=surv.dat[surv.dat$sex!="",])
+
+apoe_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ apoe_geno,
+                            data=surv.dat[!is.na(surv.dat$apoe_geno)&surv.dat$apoe_geno!="",])
+
+e4_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ apoe4_status,
+                            data=surv.dat[!is.na(surv.dat$apoe_geno)&surv.dat$apoe_geno!="",])
+
+e4_count_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ e4_count,
+                            data=surv.dat[!is.na(surv.dat$apoe_geno)&surv.dat$apoe_geno!="",])
+
+```
+
+```{r logrank,echo=FALSE}
+## -----------------------------------------------------------------------
+## 2. Pairwise log-rank test for interval-censored data
+## -----------------------------------------------------------------------
+
+pairwise_ictest <- function(data, group_var, time_start = "start_time",
+                              time_end = "end_time", adjust = "BH") {
+  data[[group_var]] <- factor(data[[group_var]])
+  levels_vec <- levels(droplevels(data[[group_var]]))
+  pairs <- combn(levels_vec, 2, simplify = FALSE)
+
+  results <- lapply(pairs, function(p) {
+    sub <- data[data[[group_var]] %in% p, ]
+    sub[[group_var]] <- factor(sub[[group_var]], levels = p)
+
+    fmla <- as.formula(paste0("Surv(", time_start, ",", time_end,
+                                ",type='interval2') ~ ", group_var))
+    test <- tryCatch(ictest(fmla, data = sub), error = function(e) NULL)
+
+    if (is.null(test)) {
+      return(data.frame(comparison = paste(p[1], "vs", p[2]),
+                         n1 = sum(sub[[group_var]] == p[1]),
+                         n2 = sum(sub[[group_var]] == p[2]),
+                         statistic = NA, p_raw = NA))
+    }
+
+    data.frame(
+      comparison = paste(p[1], "vs", p[2]),
+      n1 = sum(sub[[group_var]] == p[1]),
+      n2 = sum(sub[[group_var]] == p[2]),
+      statistic = unname(test$statistic),
+      p_raw = test$p.value
+    )
+  })
+
+  out <- do.call(rbind, results)
+  out$p_adj <- p.adjust(out$p_raw, method = adjust)
+  out[order(out$p_adj), ]
+}
+```
+
+## KM Curves
+
+```{r km curves,echo=FALSE,out.width="75%",fig.align='center'}
+ggsurvfit(overall_survfit) +
+  add_confidence_interval() +
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +
+  scale_ggsurvfit() + 
+  add_quantile() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival Overall"
+  ) +
+  coord_cartesian(xlim = c(35,100)) +
+  theme_bw()
+
+overall_survfit
+```
+
+```{r km cohort,echo=FALSE,out.width="75%",fig.align='center'}
+ggsurvfit(cohort_survfit) +
+  add_confidence_interval() +
+  add_quantile() + 
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Cohort"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, 0.2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()  
+  ) +
+  guides(fill = "none") 
+
+ggsurvfit(cohort_e3e3_survfit) +
+  add_confidence_interval() +
+  add_quantile() + 
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Cohort in e3e3 Only"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, 0.2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()  
+  ) +
+  guides(fill = "none") 
+
+ggsurvfit(cohort_e3e3_cdr0_survfit) +
+  add_confidence_interval() +
+  add_quantile() + 
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Cohort in e3e3 & Final CDR = 0 Only"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, 0.2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()  
+  ) +
+  guides(fill = "none") 
+
+ggsurvfit(cohort_survfit) +
+  add_confidence_interval() +
+  add_quantile() + 
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Cohort"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, 0.2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()  
+  ) +
+  guides(fill = "none") 
+
+ggsurvfit(cohort_survfit,
+          type="risk") +
+  add_confidence_interval() +
+  add_risktable() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Probability of A+",
+    title = "A+ Risk by Cohort"
+  ) +
+  scale_color_manual(labels = c("ADNI","OASIS","WISC"), values = c("#0072B2", "#D55E00","#009E73")) +
+  scale_fill_manual(values = c("#0072B2", "#D55E00","#009E73")) +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time)), ylim = c(0,1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.08, .75),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/cohort_risk.tiff", units="in", width=6.5, height=5, res=600)
+ggsurvfit(cohort_survfit,
+          type="risk") +
+  add_confidence_interval() +
+  #add_risktable() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Probability of A+",
+    title = "A+ Risk by Cohort"
+  ) +
+  scale_color_manual(labels = c("ADNI","OASIS","WISC"), values = c("#0072B2", "#D55E00","#009E73")) +
+  scale_fill_manual(values = c("#0072B2", "#D55E00","#009E73")) +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time)), ylim = c(0,1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.08, .75),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+dev.off()
+
+ggsurvfit(cohort_e3e3_survfit) +
+  add_confidence_interval() +
+  add_quantile() + 
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Cohort in e3e3 Only"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, 0.2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()  
+  ) +
+  guides(fill = "none") 
+
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/cohort_cd0_risk.tiff", units="in", width=6.5, height=5, res=600)
+ggsurvfit(cohort_cdr0_survfit,
+          type="risk") +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Probability of A+",
+    title = "A+ Risk by Cohort for CDR==0"
+  ) +
+  scale_color_manual(labels = c("ADNI","OASIS","WISC"), values = c("#0072B2", "#D55E00","#009E73")) +
+  scale_fill_manual(values = c("#0072B2", "#D55E00","#009E73")) +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time)), ylim = c(0,1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.08, .75),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+dev.off()
+
+ggsurvfit(cohort_e3e3_cdr0_survfit) +
+  add_confidence_interval() +
+  add_quantile() + 
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Cohort in e3e3 & Final CDR = 0 Only"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, 0.2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()  
+  ) +
+  guides(fill = "none")
+
+cohort_survfit
+cohort_e3e3_survfit
+cohort_cdr0_survfit
+cohort_e3e3_cdr0_survfit
+
+pairwise_cohort <- pairwise_ictest(surv.dat, "cohort")
+pairwise_cohort_cdr0 <- pairwise_ictest(surv.dat[which(surv.dat$last_global_cdr == 0),], "cohort")
+pairwise_cohort_e3e3 <- pairwise_ictest(surv.dat[surv.dat$apoe_geno=="e3e3",], "cohort")
+
+surv.dat.e3e3 <- surv.dat %>% filter(apoe_geno=="e3e3")
+
+cohort_e3e3_ph <- ic_sp(Surv(start_time,end_time,type="interval2") ~ cohort,
+                        data=surv.dat.e3e3,
+                        model="ph")
+```
+
+```{r tracer km,echo=FALSE,out.width="75%",fig.align='center'}
+ggsurvfit(tracer_survfit) +
+  add_confidence_interval() +
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Tracer"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, 0.3),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()  
+  ) +
+  guides(fill = "none")
+
+ggsurvfit(tracer_survfit) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Tracer"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, 0.3),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()  
+  ) +
+  guides(fill = "none")
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/tracer_risk.tiff", units="in", width=6.5, height=5, res=600)
+ggsurvfit(tracer_survfit,
+          type="risk") +
+  add_confidence_interval() +
+  #add_risktable() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Probability of A+",
+    title = "A+ Risk by Tracer"
+  ) +
+  scale_color_manual(labels = c("FBP","PiB","FBB","NAV4694"), values = c("#CC79A7", "#E69F00", "#56B4E9", "#009E73")) +
+  scale_fill_manual(values = c("#CC79A7", "#E69F00", "#56B4E9", "#009E73")) +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time)), ylim = c(0,1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.08, .75),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+dev.off()
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/tracer_cdr0_risk.tiff", units="in", width=6.5, height=5, res=600)
+ggsurvfit(tracer_cdr0_survfit,
+          type="risk") +
+  add_confidence_interval() +
+  #add_risktable() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Probability of A+",
+    title = "A+ Risk by Tracer for CDR==0"
+  ) +
+  scale_color_manual(labels = c("FBP","PiB","FBB","NAV4694"), values = c("#CC79A7", "#E69F00", "#56B4E9", "green4")) +
+  scale_fill_manual(values = c("#CC79A7", "#E69F00", "#56B4E9", "green4")) +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time)), ylim = c(0,1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.08, .75),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+dev.off()
+
+
+tracer_survfit
+tracer_cdr0_survfit
+
+pairwise_tracer <- pairwise_ictest(surv.dat, "tracer")
+
+pairwise_tracer_cdr0 <- pairwise_ictest(surv.dat[which(surv.dat$last_global_cdr == 0),], "tracer")
+```
+
+```{r sex km,echo=FALSE,out.width="75%",fig.align='center'}
+ggsurvfit(sex_survfit) +
+  add_confidence_interval() +
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Sex"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, .2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+
+ggsurvfit(sex_survfit) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by Sex"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, .2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/sex_risk.tiff", units="in", width=6.5, height=5, res=600)
+ggsurvfit(sex_survfit,
+          type="risk") +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Probability of A+",
+    title = "A+ Risk by Sex"
+  ) +
+  scale_color_manual(labels=c("Male","Female"),values=c("red4","blue3")) +
+  scale_fill_manual(values=c("red4","blue3")) +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time)), ylim = c(0,1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.1, .85),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+dev.off()
+
+sex_survfit
+
+pairwise_sex <- pairwise_ictest(surv.dat, "sex")
+```
+
+```{r km apoe,echo=FALSE,out.width="75%",fig.align='center'}
+ggsurvfit(apoe_survfit) +
+  add_confidence_interval() +
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by APOE Genotype"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = "none") +
+  guides(fill = "none")
+
+ggsurvfit(apoe_survfit) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by APOE Genotype"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.12, 0.23),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank(),
+    legend.text = element_text(size=8)
+  ) +
+  guides(fill = "none")
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/apoe_risk.tiff", units="in", width=6.5, height=5, res=600)
+ggsurvfit(apoe_survfit,
+          type="risk") +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Probability of A+",
+    title = "A+ Risk by APOE Genotype"
+  ) +
+  scale_color_manual(
+    values = c("apoe_geno=e2e2"="hotpink", "apoe_geno=e2e3"="orange2", "apoe_geno=e3e3"="red2",
+               "apoe_geno=e2e4"="purple4", "apoe_geno=e3e4"="green4", "apoe_geno=e4e4"="steelblue"),
+    labels = c("e2e2","e2e3","e3e3","e2e4","e3e4","e4e4"),
+    breaks = c("apoe_geno=e2e2","apoe_geno=e2e3","apoe_geno=e3e3","apoe_geno=e2e4","apoe_geno=e3e4","apoe_geno=e4e4")
+  ) +
+  scale_fill_manual(
+    values = c("apoe_geno=e2e2"="hotpink", "apoe_geno=e2e3"="orange2", "apoe_geno=e3e3"="red2",
+               "apoe_geno=e2e4"="purple4", "apoe_geno=e3e4"="green4", "apoe_geno=e4e4"="steelblue")
+  ) +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time)), ylim = c(0,1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.08, .75),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+dev.off()
+
+apoe_survfit
+
+pairwise_apoe <- pairwise_ictest(surv.dat, "apoe_geno")
+```
+
+
+```{r km e4 count,echo=FALSE,out.width="75%",fig.align='center'}
+ggsurvfit(e4_count_survfit) +
+  add_confidence_interval() +
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by APOE-e4 Count"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.15, .2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+
+ggsurvfit(e4_count_survfit) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by APOE-e4 Count"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.15, .2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+
+e4_count_survfit
+
+pairwise_e4_count <- pairwise_ictest(surv.dat, "e4_count")
+```
+
+```{r km e4,echo=FALSE,out.width="75%",fig.align='center'}
+ggsurvfit(e4_survfit) +
+  add_confidence_interval() +
+  add_risktable(risktable_stats = c("{round(n.risk)}", "{round(n.event)}"),
+                stats_label = c("Number at Risk", "Number of Events")) +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by APOE-e4 Status"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, .2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+
+ggsurvfit(e4_survfit) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "P(A-)",
+    title = "Amyloid- Survival by APOE-e4 Status"
+  ) +
+  scale_color_brewer(palette = "Set1") +
+  scale_fill_brewer(palette = "Set1") +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time))) +
+  theme_bw() +
+  theme(
+    legend.position = c(.2, .2),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank()
+  ) +
+  guides(fill = "none")
+
+e4_survfit
+
+pairwise_e4 <- pairwise_ictest(surv.dat, "apoe4_status")
+```
+
+
+### Save results
+
+Log-rank (`ictest`), pairwise log-rank, and Kaplan-Meier / Turnbull (`survfit`) results
+are written to CSV in `out_dir`. Each object gets its own file, and combined "master"
+tables are also written so results can be scanned in one place.
+
+```{r save results, echo=FALSE, message=FALSE, warning=FALSE}
+## =============================================================================
+## Export logrank / pairwise / survfit results as CSV
+## =============================================================================
+
+out_dir <- "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival"
+tab_dir <- file.path(out_dir, "tables")
+dir.create(tab_dir, recursive = TRUE, showWarnings = FALSE)
+
+## -----------------------------------------------------------------------
+## Helpers
+## -----------------------------------------------------------------------
+
+get_existing <- function(nms, env = parent.frame()) {
+  found <- nms[vapply(nms, exists, logical(1), envir = env, inherits = TRUE)]
+  if (!length(found)) return(list())
+  stats::setNames(lapply(found, get, envir = env, inherits = TRUE), found)
+}
+
+save_csv <- function(x, name) {
+  if (is.null(x) || !NROW(x)) return(invisible(NULL))
+  write.csv(x, file.path(tab_dir, paste0(name, ".csv")), row.names = FALSE)
+  invisible(NULL)
+}
+
+## -----------------------------------------------------------------------
+## 1. Log-rank (ictest) results
+## -----------------------------------------------------------------------
+## ictest objects carry everything needed:
+##   $statistic  named "Chi Square" (k-sample) or "Z" (two-sample)
+##   $parameter  named "df"; NULL for two-sample tests
+##   $U          score statistic per level, names like "cohort=ADNI"
+##   $N          n per level, same names
+##   $algorithm  "pclt" (permutation central limit thm), "exact", "scoretest", ...
+
+logrank_objs <- get_existing(c(
+  "logrank_cohort",
+  "logrank_cohort_e3e3",
+  "logrank_cohort_cdr0",
+  "logrank_cohort_e3e3_cdr0",
+  "logrank_tracer",
+  "logrank_tracer_cdr0",
+  "logrank_apoe"
+))
+
+## strip the "cohort=" / "tracer=" prefix off level names
+lvl_labels <- function(nms) sub("^[^=]*=", "", nms)
+lvl_var    <- function(nms) {
+  v <- unique(sub("=.*$", "", nms))
+  if (length(v) == 1) v else NA_character_
+}
+
+## one row per test
+tidy_ictest <- function(x, label) {
+  nm      <- names(x$statistic)
+  stat_nm <- if (length(nm)) nm[1] else NA_character_
+  stat    <- if (!is.null(x$statistic)) as.numeric(x$statistic)[1] else NA_real_
+  df      <- if (!is.null(x$parameter)) as.numeric(x$parameter)[1] else NA_real_
+  pv      <- if (!is.null(x$p.value)) as.numeric(x$p.value)[1] else NA_real_
+
+  ## two-sample tests report Z with no df; Z^2 is the equivalent 1-df chi-square
+  if (!is.na(stat_nm) && grepl("^Z", stat_nm)) {
+    chisq <- stat^2
+    df    <- 1
+  } else {
+    chisq <- stat
+  }
+
+  data.frame(
+    test       = label,
+    group_var  = lvl_var(names(x$U)),
+    n          = if (!is.null(x$N)) sum(as.numeric(x$N)) else NA_real_,
+    n_groups   = length(x$N),
+    stat_name  = stat_nm,
+    statistic  = stat,
+    chi_square = chisq,
+    df         = df,
+    p_value    = pv,
+    algorithm  = if (!is.null(x$algorithm)) x$algorithm else NA_character_,
+    method     = if (!is.null(x$method)) x$method else NA_character_,
+    stringsAsFactors = FALSE
+  )
+}
+
+logrank_table <- do.call(
+  rbind,
+  Map(function(obj, nm) tryCatch(tidy_ictest(obj, nm), error = function(e) NULL),
+      logrank_objs, names(logrank_objs))
+)
+
+if (!is.null(logrank_table)) {
+  rownames(logrank_table) <- NULL
+  logrank_table$p_value_fmt <- format.pval(logrank_table$p_value, digits = 3, eps = 1e-4)
+  save_csv(logrank_table, "logrank_tests")
+}
+
+## one row per test x level: n and score statistic U
+## U is like Obs-Exp: positive implies earlier failures (earlier A+) than expected
+tidy_ictest_levels <- function(x, label) {
+  if (is.null(x$U)) return(NULL)
+  nms <- names(x$U)
+  N   <- if (!is.null(x$N)) as.numeric(x$N[nms]) else rep(NA_real_, length(nms))
+
+  data.frame(
+    test      = label,
+    group_var = lvl_var(nms),
+    group     = lvl_labels(nms),
+    n         = N,
+    U         = as.numeric(x$U),
+    p_value   = if (!is.null(x$p.value)) as.numeric(x$p.value)[1] else NA_real_,
+    stringsAsFactors = FALSE
+  )
+}
+
+logrank_scores <- do.call(
+  rbind,
+  Map(function(obj, nm) tryCatch(tidy_ictest_levels(obj, nm), error = function(e) NULL),
+      logrank_objs, names(logrank_objs))
+)
+
+if (!is.null(logrank_scores)) {
+  rownames(logrank_scores) <- NULL
+  save_csv(logrank_scores, "logrank_scores_by_level")
+}
+
+# ## BH-adjusted e3e3 cohort-vs-cohort comparisons built by hand above
+# if (exists("logrank_cohort_e3e3_pvalues") && exists("logrank_cohort_e3e3_pvalues_adj")) {
+#   logrank_cohort_e3e3_adj_table <- data.frame(
+#     comparison = c("WISC vs OASIS", "WISC vs ADNI", "OASIS vs ADNI"),
+#     p_raw      = as.numeric(logrank_cohort_e3e3_pvalues),
+#     p_adj_BH   = as.numeric(logrank_cohort_e3e3_pvalues_adj),
+#     subset     = "apoe_geno == e3e3",
+#     stringsAsFactors = FALSE
+#   )
+#   save_csv(logrank_cohort_e3e3_adj_table, "logrank_cohort_e3e3_pairwise_BH")
+# }
+
+## -----------------------------------------------------------------------
+## 2. Pairwise log-rank results
+## -----------------------------------------------------------------------
+pairwise_objs <- get_existing(c(
+  "pairwise_cohort",
+  "pairwise_cohort_cdr0",
+  "pairwise_cohort_e3e3",
+  "pairwise_tracer",
+  "pairwise_tracer_cdr0",
+  "pairwise_sex",
+  "pairwise_apoe",
+  "pairwise_e4_count",
+  "pairwise_e4"
+))
+
+invisible(Map(function(obj, nm) save_csv(obj, nm), pairwise_objs, names(pairwise_objs)))
+
+pairwise_table <- do.call(
+  rbind,
+  Map(function(obj, nm) {
+    d <- as.data.frame(obj)
+    d <- cbind(variable = sub("^pairwise_", "", nm), d)
+    rownames(d) <- NULL
+    d
+  }, pairwise_objs, names(pairwise_objs))
+)
+
+if (!is.null(pairwise_table)) {
+  rownames(pairwise_table) <- NULL
+  save_csv(pairwise_table, "pairwise_logrank_all")
+}
+
+## -----------------------------------------------------------------------
+## 3. survfit curves + quantiles
+## -----------------------------------------------------------------------
+
+## survfit() -> long data frame of the estimated curve(s)
+tidy_survfit_df <- function(fit, label) {
+  n <- length(fit$time)
+  if (!n) return(NULL)
+  pick <- function(v) if (!is.null(v) && length(v) == n) as.numeric(v) else rep(NA_real_, n)
+
+  strata <- if (is.null(fit$strata)) rep("Overall", n) else rep(names(fit$strata), fit$strata)
+  if (length(strata) != n) strata <- rep(NA_character_, n)
+
+  surv <- pick(fit$surv)
+  data.frame(
+    model     = label,
+    strata    = strata,
+    time      = as.numeric(fit$time),
+    n_risk    = pick(fit$n.risk),
+    n_event   = pick(fit$n.event),
+    n_censor  = pick(fit$n.censor),
+    surv      = surv,
+    risk      = 1 - surv,
+    std_err   = pick(fit$std.err),
+    conf_low  = pick(fit$lower),
+    conf_high = pick(fit$upper),
+    stringsAsFactors = FALSE
+  )
+}
+
+## survfit() -> quantiles of the survival distribution (e.g. median age at A+)
+survfit_quantiles_df <- function(fit, label, probs = c(0.25, 0.5, 0.75)) {
+  q <- tryCatch(quantile(fit, probs = probs, conf.int = TRUE), error = function(e) NULL)
+  if (is.null(q)) return(NULL)
+
+  est <- if (is.list(q)) q$quantile else q
+  lo  <- if (is.list(q)) q$lower    else NULL
+  hi  <- if (is.list(q)) q$upper    else NULL
+
+  if (is.null(dim(est))) {
+    strata_nm <- if (is.null(fit$strata)) "Overall" else names(fit$strata)[1]
+    data.frame(
+      model = label, strata = strata_nm, quantile = probs,
+      estimate  = as.numeric(est),
+      conf_low  = if (is.null(lo)) NA_real_ else as.numeric(lo),
+      conf_high = if (is.null(hi)) NA_real_ else as.numeric(hi),
+      stringsAsFactors = FALSE
+    )
+  } else {
+    data.frame(
+      model    = label,
+      strata   = rep(rownames(est), times = ncol(est)),
+      quantile = rep(probs, each = nrow(est)),
+      estimate  = as.numeric(est),
+      conf_low  = if (is.null(lo)) NA_real_ else as.numeric(lo),
+      conf_high = if (is.null(hi)) NA_real_ else as.numeric(hi),
+      stringsAsFactors = FALSE
+    )
+  }
+}
+
+survfit_objs <- get_existing(c(
+  "overall_survfit",
+  "cohort_survfit",
+  "cohort_e3e3_survfit",
+  "cohort_cdr0_survfit",
+  "cohort_e3e3_cdr0_survfit",
+  "tracer_survfit",
+  "tracer_cdr0_survfit",
+  "sex_survfit",
+  "apoe_survfit",
+  "e4_survfit",
+  "e4_count_survfit",
+  "edu_survfit",
+  "race_survfit",
+  "race_collapsed_survfit",
+  "minority_survfit"
+))
+
+survfit_curves <- Map(function(obj, nm) {
+  d <- tryCatch(tidy_survfit_df(obj, nm), error = function(e) NULL)
+  save_csv(d, paste0("survfit_", sub("_survfit$", "", nm)))
+  d
+}, survfit_objs, names(survfit_objs))
+
+survfit_curves_all <- do.call(rbind, Filter(Negate(is.null), survfit_curves))
+if (!is.null(survfit_curves_all)) {
+  rownames(survfit_curves_all) <- NULL
+  save_csv(survfit_curves_all, "survfit_curves_all")
+}
+
+survfit_quantiles_all <- do.call(
+  rbind,
+  Filter(Negate(is.null),
+         Map(function(obj, nm) tryCatch(survfit_quantiles_df(obj, nm), error = function(e) NULL),
+             survfit_objs, names(survfit_objs)))
+)
+if (!is.null(survfit_quantiles_all)) {
+  rownames(survfit_quantiles_all) <- NULL
+  save_csv(survfit_quantiles_all, "survfit_quantiles_all")
+}
+
+## -----------------------------------------------------------------------
+## 4. What got written
+## -----------------------------------------------------------------------
+written <- list.files(tab_dir, pattern = "\\.csv$", full.names = FALSE)
+cat("Wrote", length(written), "CSV files to:\n", tab_dir, "\n\n")
+print(written)
+
+logrank_table
+logrank_scores
+```

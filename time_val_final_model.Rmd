@@ -1,0 +1,806 @@
+---
+title: "Aligned curves"
+author: "William Coath"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# Set up
+
+```{r paths}
+root_dir = "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper"
+data_dir = paste0(root_dir,"/data")
+out_dir = paste0(root_dir,"/output")
+  
+knitr::opts_knit$set(root.dir = data_dir)
+#colour pallete
+cbbPalette <- c("#E69F00", "#56B4E9", "#009E73","#CC79A7","#D55E00","#999999", "#0072B2","darkgreen","coral1","#000000")
+
+```
+
+### Load in packages
+
+
+```{r packages}
+library(tidyverse)
+library(ggpubr)
+library(gtsummary)
+library(ggpmisc)
+```
+
+
+## Load data
+
+```{r}
+df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_finalfull_demog.csv')) %>%
+  mutate(proc = factor(proc, levels = c("TEMPOS-WC","TEMPOS-COMP")))
+
+
+
+df <- df %>%
+  group_by(participant_id) %>%
+  mutate(tracers = paste(sort(unique(tracer)), collapse = ", ")) %>%
+  ungroup()
+
+df <- df %>%
+  group_by(participant_id,proc) %>%
+  mutate(amy_status = factor(ifelse(any(cl >= 20),"A+","A-"),levels = c("A-","A+"))) %>%
+  ungroup()
+           
+```
+
+
+## import fullsample SILA model and estimates
+
+```{r}
+procs_pooled <- c("wcwm", "wc")
+
+# Single-pass (point-estimate) pooled SILA outputs from
+# sila_final_full_pooled_single.m, written to <out>/final_full_pooled_models
+# as <proc>_final_pooled_single_{tsila,onsets}.csv. The matching bootstrap
+# curves from sila_final_full_pooled_bootstrap.m live in a sibling directory
+# and are loaded in the next block to build the 95% CI band.
+single_dir <- paste0(out_dir, "/final_full_pooled_models")
+boot_dir   <- paste0(out_dir, "/final_full_pooled_bootstrap")
+
+read_single_file <- function(proc, file_type, base_dir) {
+  fname <- paste0(proc, "_final_pooled_single_", file_type, ".csv")
+  fpath <- file.path(base_dir, fname)
+  if (!file.exists(fpath)) {
+    warning(sprintf("Single-pass file not found, skipping: %s", fname))
+    return(NULL)
+  }
+  read.csv(fpath) %>% mutate(proc = proc)
+}
+
+pooled_full_tsila <- map_dfr(procs_pooled, read_single_file,
+                              file_type = "tsila", base_dir = single_dir) %>%
+  mutate(proc = factor(proc, levels = c("wc","wcwm"), labels = c("TEMPOS-WC","TEMPOS-COMP"))) %>%
+  rename(cl=val)
+
+
+pooled_full_onsets <- map_dfr(procs_pooled, read_single_file,
+                              file_type = "onsets", base_dir = single_dir) %>% 
+  mutate(proc = factor(proc, levels = c("wc","wcwm"), labels = c("TEMPOS-WC","TEMPOS-COMP"))) %>%
+  rename(cl=val, 
+         pet_age=age) 
+
+combined.df <- left_join(pooled_full_onsets,df, by = c("subid","cl","pet_age","proc"))
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap 95% CI band (pooled model)
+# ---------------------------------------------------------------------------
+# sila_final_full_pooled_bootstrap.m writes one SILA value-vs-time curve per
+# replicate to
+# <out>/final_full_pooled_bootstrap/<proc>_final_pooled_bootstrap_boot_tsila.csv.
+# Following plot_tsila_tdrs_replicate_curves_studycomp_cohort_tracer_trunc.R,
+# each replicate curve is interpolated onto a common adtime grid and the
+# 2.5th / 97.5th percentiles across replicates give a 95% band. The CENTRAL
+# line on every aligned plot stays the single-pass full-sample curve
+# (pooled_full_tsila); the bootstrap only supplies the band around it.
+
+GRID_STEP    <- 0.25   # adtime grid spacing (years) for the band
+MIN_COVERAGE <- 0.10   # mask grid points supported by < 10% of replicates
+
+read_boot_file <- function(proc, file_type, base_dir) {
+  fname <- paste0(proc, "_final_pooled_bootstrap_", file_type, ".csv")
+  fpath <- file.path(base_dir, fname)
+  if (!file.exists(fpath)) {
+    warning(sprintf("Bootstrap file not found, skipping: %s", fname))
+    return(NULL)
+  }
+  read.csv(fpath) %>% mutate(proc = proc)
+}
+
+# Linear interpolation of one replicate curve onto the query grid; NA outside
+# the replicate's modelled range (rule = 1, no extrapolation).
+interp_safe <- function(x, y, xout) {
+  ok <- !is.na(x) & !is.na(y)
+  x <- x[ok]; y <- y[ok]
+  if (length(unique(x)) < 2) return(rep(NA_real_, length(xout)))
+  approx(x = x, y = y, xout = xout, rule = 1, ties = "ordered")$y
+}
+
+# Percentile band for one proc's replicate curves: interpolate every replicate
+# onto a shared grid, then take per-grid 2.5/97.5 percentiles. Grid points
+# supported by fewer than MIN_COVERAGE of replicates are set to NA so the
+# ribbon terminates naturally at the sparse edges.
+# x_min / x_max clip the grid to the single-pass full-sample curve's modelled
+# range, so the 95% CI band starts and stops with the full-sample model line
+# rather than extending into territory covered only by replicate curves.
+build_band <- function(bt, x_col, y_col,
+                       x_min = NA_real_, x_max = NA_real_,
+                       grid_step = GRID_STEP, min_cov = MIN_COVERAGE) {
+  xr <- range(bt[[x_col]], na.rm = TRUE)
+  if (!all(is.finite(xr))) return(tibble())
+  # Clip to the full-sample curve's range (no-op when x_min / x_max are NA).
+  if (is.finite(x_min)) xr[1] <- max(xr[1], x_min)
+  if (is.finite(x_max)) xr[2] <- min(xr[2], x_max)
+  if (!all(is.finite(xr)) || xr[1] > xr[2]) return(tibble())
+  xgrid <- seq(xr[1], xr[2], by = grid_step)
+  # seq() stops short when the span isn't an exact multiple of grid_step;
+  # append the endpoint so the ribbon reaches the end of the line exactly.
+  if (max(xgrid) < xr[2]) xgrid <- c(xgrid, xr[2])
+  bt %>%
+    dplyr::select(bootstrap, all_of(c(x_col, y_col))) %>%
+    rename(x_in = all_of(x_col), y_in = all_of(y_col)) %>%
+    arrange(bootstrap, x_in) %>%
+    group_by(bootstrap) %>%
+    summarise(grid_x = list(xgrid),
+              grid_y = list(interp_safe(x_in, y_in, xgrid)),
+              .groups = "drop") %>%
+    unnest(c(grid_x, grid_y)) %>%
+    rename(x = grid_x, y = grid_y) %>%
+    group_by(x) %>%
+    summarise(n_rep    = sum(!is.na(y)),
+              coverage = n_rep / dplyr::n(),
+              median   = median(y, na.rm = TRUE),
+              lower    = quantile(y, 0.025, na.rm = TRUE),
+              upper    = quantile(y, 0.975, na.rm = TRUE),
+              .groups  = "drop") %>%
+    mutate(across(c(median, lower, upper),
+                  ~ if_else(coverage < min_cov, NA_real_, .x)))
+}
+
+boot_tsila_raw <- map_dfr(procs_pooled, read_boot_file,
+                          file_type = "boot_tsila", base_dir = boot_dir)
+
+if (nrow(boot_tsila_raw) == 0) {
+  warning("No bootstrap boot_tsila files found; aligned plots will omit the 95% CI band.")
+  boot_band <- tibble(proc = factor(character(), levels = c("TEMPOS-WC","TEMPOS-COMP")),
+                      x = numeric(), n_rep = integer(), coverage = numeric(),
+                      median = numeric(), lower = numeric(), upper = numeric())
+} else {
+  boot_tsila <- boot_tsila_raw %>%
+    mutate(proc = factor(proc, levels = c("wc","wcwm"),
+                         labels = c("TEMPOS-WC","TEMPOS-COMP"))) %>%
+    rename(cl = val)
+
+  # Per-proc adtime range of the single-pass full-sample curve. The band is
+  # clipped to this so the 95% CI ribbon terminates exactly where the red
+  # full-sample model line ends on every aligned plot.
+  curve_ranges <- pooled_full_tsila %>%
+    group_by(proc) %>%
+    summarise(curve_min = min(adtime, na.rm = TRUE),
+              curve_max = max(adtime, na.rm = TRUE),
+              .groups = "drop")
+
+  # One pooled band per processing method (bootstrap == 0, if present, is the
+  # original sample, not a replicate, so it is excluded from the band).
+  boot_band <- boot_tsila %>%
+    filter(bootstrap != 0) %>%
+    group_by(proc) %>%
+    group_modify(~ {
+      # .y is the one-row group key. Base-R subsetting here avoids masking
+      # curve_ranges$proc with the group column of the same name.
+      rng <- curve_ranges[curve_ranges$proc == .y$proc[[1]], ]
+      build_band(.x, "adtime", "cl",
+                 x_min = if (nrow(rng) == 1) rng$curve_min else NA_real_,
+                 x_max = if (nrow(rng) == 1) rng$curve_max else NA_real_)
+    }) %>%
+    ungroup()
+}
+
+```
+
+## FULL model aligned
+
+Longitudinal scans only
+
+```{r}
+
+min_adtime <- min(pooled_full_tsila$adtime[pooled_full_tsila$proc=="TEMPOS-COMP"])
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  group_by(subid) %>%
+  mutate(n_obs = n()) %>%
+  ungroup() %>%
+  filter(n_obs>1) %>%
+  ggplot(aes(x=pet_age,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  #geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.25) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  #geom_line(data = pooled_full_tsila %>%
+   # filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  #scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_x_continuous(breaks = seq(50,90,10)) +
+  labs(y = "CL", x = "Age at scan (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_spaghetti_long.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  group_by(subid) %>%
+  mutate(n_obs = n()) %>%
+  ungroup() %>%
+  filter(n_obs>1) %>%
+  ggplot(aes(x=estdtt0,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_ribbon(data = boot_band %>%
+    filter(proc=="TEMPOS-COMP", !is.na(lower), !is.na(upper)),
+    mapping = aes(x = x, ymin = lower, ymax = upper),
+    inherit.aes = FALSE, fill = "red", alpha = 0.15) +
+  geom_point(alpha=0.25) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  geom_line(data = pooled_full_tsila %>%
+    filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  #scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_x_continuous(breaks = c(min_adtime, seq(0,50,10)), labels = c("A-", "0", "10", "20", "30","40", "50")) +
+  labs(y = "CL", x = "Amyloid time (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_aligned_time_val_long.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+```
+
+Longitudinal scans only
+
+```{r}
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  ggplot(aes(x=pet_age,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  #geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.25) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  #geom_line(data = pooled_full_tsila %>%
+   # filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_x_continuous(breaks = seq(50,90,10)) +
+  labs(y = "CL", x = "Age at scan (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_spaghetti.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  ggplot(aes(x=estdtt0,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_ribbon(data = boot_band %>%
+    filter(proc=="TEMPOS-COMP", !is.na(lower), !is.na(upper)),
+    mapping = aes(x = x, ymin = lower, ymax = upper),
+    inherit.aes = FALSE, fill = "red", alpha = 0.15) +
+  geom_point(alpha=0.25) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  geom_line(data = pooled_full_tsila %>%
+    filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
+  scale_color_manual(values = cbbPalette, name  = "Tracer")+
+  scale_x_continuous(breaks = c(min_adtime, seq(0,50,10)), labels = c("A-", "0", "10", "20", "30","40", "50")) +
+  labs(y = "CL", x = "Amyloid time (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_aligned_time_val.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+```
+
+Example plot with milestones
+
+```{r}
+
+library(purrr)
+
+## trajectory
+curve_dat <- pooled_full_tsila %>%
+  filter(proc == "TEMPOS-COMP") %>%
+  arrange(adtime)
+
+## discrete milestones
+milestones <- tibble::tribble(
+  ~cl, ~label, ~col,
+   #10, "10 CL: Earliest abnormal amyloid", "#4E79A7",
+   30, "30 CL: Strong evidence of amyloid positivity", "#59A14F",
+  100, "100 CL: Average early AD dementia amyloid burden", "#E15759"
+)
+
+## estimate event times
+milestones <- milestones %>%
+  mutate(
+    adtime = map_dbl(
+      cl,
+      ~ approx(
+          x = curve_dat$cl,
+          y = curve_dat$adtime,
+          xout = .x
+        )$y
+    )
+  )
+
+## tau transition zone
+tau_zone <- tibble(
+  cl_start = 50,
+  cl_end   = 70
+) %>%
+  mutate(
+    t_start = approx(
+      x = curve_dat$cl,
+      y = curve_dat$adtime,
+      xout = cl_start
+    )$y,
+
+    t_end = approx(
+      x = curve_dat$cl,
+      y = curve_dat$adtime,
+      xout = cl_end
+    )$y
+  )
+
+xmin_plot <- min(curve_dat$adtime)
+
+p <- ggplot(curve_dat, aes(adtime, cl)) +
+
+  ## tau temporal window
+  annotate(
+    "rect",
+    xmin = tau_zone$t_start,
+    xmax = tau_zone$t_end,
+    ymin = -Inf,
+    ymax = tau_zone$cl_start,
+    fill = "#F28E2B",
+    alpha = 0.05
+  ) +
+
+  ## tau CL band
+  annotate(
+    "rect",
+    xmin = -Inf,
+    xmax = tau_zone$t_end,
+    ymin = 50,
+    ymax = 70,
+    fill = "#F28E2B",
+    alpha = 0.05
+  ) +
+
+  ## horizontal milestone segments
+  geom_segment(
+    data = milestones,
+    aes(
+      x = -Inf,
+      xend = adtime,
+      y = cl,
+      yend = cl,
+      color = label
+    ),
+    linewidth = 0.9,
+    linetype = "dashed"
+  ) +
+
+  ## vertical milestone segments
+  geom_segment(
+    data = milestones,
+    aes(
+      x = adtime,
+      xend = adtime,
+      y = -Inf,
+      yend = cl,
+      color = label
+    ),
+    linewidth = 0.9
+  ) +
+
+  ## tau start/end verticals
+  geom_segment(
+    aes(
+      x = tau_zone$t_start,
+      xend = tau_zone$t_start,
+      y = -Inf,
+      yend = 50
+    ),
+    color = "#F28E2B",
+    linewidth = 1
+  ) +
+
+  geom_segment(
+    aes(
+      x = tau_zone$t_end,
+      xend = tau_zone$t_end,
+      y = -Inf,
+      yend = 70
+    ),
+    color = "#F28E2B",
+    linewidth = 1
+  ) +
+
+  ## tau horizontal boundaries
+  geom_segment(
+    aes(
+      x = -Inf,
+      xend = tau_zone$t_start,
+      y = 50,
+      yend = 50
+    ),
+    color = "#F28E2B",
+    linewidth = 0.9,
+    linetype = "dotted"
+  ) +
+
+  geom_segment(
+    aes(
+      x = -Inf,
+      xend = tau_zone$t_end,
+      y = 70,
+      yend = 70
+    ),
+    color = "#F28E2B",
+    linewidth = 0.9,
+    linetype = "dotted"
+  ) +
+
+  ## trajectory
+  geom_line(
+    linewidth = 1.3,
+    color = "black"
+  ) +
+
+  ## points at intersections
+  geom_point(
+    data = milestones,
+    aes(x = adtime, y = cl, color = label),
+    size = 3
+  ) +
+
+  ## milestone annotations
+  geom_text(
+    data = milestones,
+    aes(
+      x = -Inf,
+      y = cl,
+      label = paste0(
+        label,
+        " (~",
+        round(adtime),
+        " yrs)"
+      ),
+      color = label
+    ),
+    hjust = 0,
+    vjust = -0.5,
+    size = 4
+  ) +
+
+  ## tau annotation
+  annotate(
+    "text",
+    x = -Inf,
+    y = 70,
+    hjust = 0,
+    vjust = -0.5,
+    size = 4,
+    color = "#F28E2B",
+    label = paste0(
+      "50-70 CL: Transition zone for tau positivity (~",
+      round(tau_zone$t_start),
+      "-",
+      round(tau_zone$t_end),
+      " yrs)"
+    )
+  ) +
+
+  ## reference line
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "grey60"
+  ) +
+
+  scale_color_manual(
+    values = setNames(milestones$col, milestones$label)
+  ) +
+
+  scale_x_continuous(
+    breaks = c(min_adtime, seq(0, 30, 10)),
+    labels = c("A-", "0", "10", "20", "30")
+  ) +
+  scale_y_continuous(
+    limits = c(-5,175)
+  ) +
+
+  labs(
+    y = "Centiloids",
+    x = "Time from A+ at 20 CL (yrs)",
+    title = "Key milestones on the amyloid timeline"
+  ) +
+
+  theme_minimal() +
+  theme(
+    axis.text = element_text(size = 14),
+    axis.title = element_text(size = 14),
+    panel.grid.minor = element_blank(),
+    legend.position = "none",
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.5
+    )
+  )
+
+p
+
+png(paste0(out_dir,"/pooled_model_CL_time_milestones.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+```
+
+
+## How a participant's 95% CI for EAOA is built (worked example)
+
+A participant's estimated amyloid onset age (EAOA) is obtained by aligning
+their final CL value to the modelled value-vs-time curve: solving the curve for
+the amyloid time `t` at that CL gives `EAOA = age at final scan - t`. Repeating
+this against each of the bootstrap replicate curves gives a distribution of
+EAOA, and the 2.5th / 97.5th percentiles of that distribution are the 95% CI.
+
+Because `age at final scan` is a constant, EAOA is a strictly decreasing
+function of `t`: the *latest* alignment time gives the *earliest* onset age.
+So the 2.5th percentile of EAOA comes from the 97.5th percentile of `t`, and
+the width of the arrow below (in amyloid-time years) is exactly the width of
+the participant's EAOA 95% CI (in years of age).
+
+```{r}
+
+DEMO_TARGET_CL <- 134             # illustrate with a final scan near this CL
+DEMO_PROC      <- "TEMPOS-COMP"
+EXTRAP_YEARS   <- max(curve_dat$adtime)              # matches the tail extrapolation in SILA_estimate_val2time.m
+
+# Solve one value-vs-time curve for the amyloid time at a given CL.
+# Mirrors SILA_estimate_val2time.m for a curve that increases with time:
+# linear interpolation inside the modelled range; beyond either end, a linear
+# fit to the terminal EXTRAP_YEARS of the curve is extrapolated. Keeping the
+# extrapolation means replicates whose curves never reach the target CL still
+# contribute an alignment, exactly as they do in the SILA pipeline (dropping
+# them instead would bias the interval).
+val2time_curve <- function(cl_vec, adtime_vec, target,
+                           extrap_years = EXTRAP_YEARS) {
+  ok <- is.finite(cl_vec) & is.finite(adtime_vec)
+  cl_vec <- cl_vec[ok]; adtime_vec <- adtime_vec[ok]
+  if (length(unique(adtime_vec)) < 2) return(NA_real_)
+  o <- order(adtime_vec); cl_vec <- cl_vec[o]; adtime_vec <- adtime_vec[o]
+
+  tail_time <- function(keep) {
+    if (sum(keep) < 2) return(NA_real_)
+    cf <- stats::coef(stats::lm(cl_vec[keep] ~ adtime_vec[keep]))
+    if (!is.finite(cf[[2]]) || cf[[2]] == 0) return(NA_real_)
+    unname((target - cf[[1]]) / cf[[2]])
+  }
+
+  if (target > max(cl_vec)) {
+    tail_time(adtime_vec > max(adtime_vec) - extrap_years)   # extrapolate forwards
+  } else if (target < min(cl_vec)) {
+    tail_time(adtime_vec < min(adtime_vec) + extrap_years)   # extrapolate backwards
+  } else {
+    approx(x = cl_vec, y = adtime_vec, xout = target,
+           rule = 1, ties = "ordered")$y
+  }
+}
+
+if (!exists("boot_tsila") || nrow(boot_tsila) == 0) {
+  message("No bootstrap replicate curves loaded; skipping the EAOA CI example plot.")
+} else {
+
+  curve_demo <- pooled_full_tsila %>%
+    filter(proc == DEMO_PROC) %>%
+    arrange(adtime)
+
+  demo_reps <- boot_tsila %>%
+    filter(proc == DEMO_PROC, bootstrap != 0)
+
+  # Pick the real participant whose FINAL scan CL is closest to DEMO_TARGET_CL.
+  demo_participant <- combined.df %>%
+    filter(proc == DEMO_PROC, is.finite(cl), is.finite(pet_age)) %>%
+    group_by(subid) %>%
+    slice_max(pet_age, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    slice_min(abs(cl - DEMO_TARGET_CL), n = 1, with_ties = FALSE)
+
+  demo_cl  <- demo_participant$cl[1]
+  demo_age <- demo_participant$pet_age[1]
+
+  # Align that CL to every replicate curve -> one amyloid time per replicate,
+  # and hence one EAOA per replicate.
+  demo_align <- demo_reps %>%
+    group_by(bootstrap) %>%
+    summarise(adtime_at_cl = val2time_curve(cl, adtime, demo_cl),
+              .groups = "drop") %>%
+    filter(is.finite(adtime_at_cl)) %>%
+    mutate(cl = demo_cl, eaoa = demo_age - adtime_at_cl)
+
+  n_used  <- nrow(demo_align)
+  n_total <- dplyr::n_distinct(demo_reps$bootstrap)
+
+  # Percentiles. eaoa_lo pairs with t_hi and vice versa (EAOA decreases in t).
+  t_lo    <- unname(quantile(demo_align$adtime_at_cl, 0.025, na.rm = TRUE))
+  t_hi    <- unname(quantile(demo_align$adtime_at_cl, 0.975, na.rm = TRUE))
+  eaoa_lo <- unname(quantile(demo_align$eaoa,         0.025, na.rm = TRUE))
+  eaoa_hi <- unname(quantile(demo_align$eaoa,         0.975, na.rm = TRUE))
+
+  # Highlight the replicate alignment nearest each percentile, so the red
+  # points sit on actual replicate curves rather than floating at an
+  # interpolated percentile.
+  demo_extreme_pts <- bind_rows(
+    demo_align %>% slice_min(abs(adtime_at_cl - t_lo), n = 1, with_ties = FALSE) %>%
+      mutate(pct_label = "97.5th pct EAOA (earliest alignment)"),
+    demo_align %>% slice_min(abs(adtime_at_cl - t_hi), n = 1, with_ties = FALSE) %>%
+      mutate(pct_label = "2.5th pct EAOA (latest alignment)")
+  )
+  demo_extreme_curves <- demo_reps %>%
+    filter(bootstrap %in% demo_extreme_pts$bootstrap)
+
+  #x_lim   <- range(c(curve_demo$adtime, demo_align$adtime_at_cl), na.rm = TRUE) +
+  #           c(-3, 5)
+  x_lim <- c(-30, 30)
+  y_lim   <- c(-5,175)
+  arrow_y <- demo_cl - 80
+
+  p_ci_demo <- ggplot() +
+    geom_hline(yintercept = 20, linetype = "dashed", colour = "grey70") +
+    geom_vline(xintercept = 0,  linetype = "dashed", colour = "grey70") +
+
+    ## every bootstrap replicate curve
+    geom_line(data = demo_reps,
+              aes(x = adtime, y = cl, group = bootstrap),
+              colour = "grey45", alpha = 0.04, linewidth = 0.3) +
+
+    ## the two replicates that define the interval
+    #geom_line(data = demo_extreme_curves,
+    #          aes(x = adtime, y = cl, group = bootstrap),
+    #          colour = "red", alpha = 0.55, linewidth = 0.5) +
+
+    ## single-pass full-sample model line
+    geom_line(data = curve_demo, aes(x = adtime, y = cl),
+              colour = "black", linewidth = 0.9) +
+
+    ## the participant's final CL
+    geom_hline(yintercept = demo_cl, linetype = "dotted",
+               colour = "#0072B2", linewidth = 0.6) +
+
+    ## that CL aligned to each replicate curve
+    geom_point(data = demo_align, aes(x = adtime_at_cl, y = cl),
+               colour = "#0072B2", alpha = 0.12, size = 1.6) +
+
+    ## the 2.5th / 97.5th percentile alignments
+    geom_point(data = demo_extreme_pts, aes(x = adtime_at_cl, y = cl),
+               colour = "red", size = 3, alpha = 0.95) +
+
+    ## droplines from the red points down to the interval arrow
+    geom_segment(data = demo_extreme_pts,
+                 aes(x = adtime_at_cl, xend = adtime_at_cl,
+                     y = arrow_y, yend = cl),
+                 colour = "red", linetype = "dashed", linewidth = 0.4) +
+
+    ## the interval itself
+    annotate("segment", x = t_lo, xend = t_hi, y = arrow_y, yend = arrow_y,
+             colour = "red", linewidth = 0.8,
+             arrow = grid::arrow(ends = "both", type = "closed",
+                                 length = grid::unit(0.12, "in"))) +
+    annotate("text", x = mean(c(t_lo, t_hi)), y = arrow_y - 4,
+             label = sprintf("95%% CI = %.1f - %.1f yrs", t_lo, t_hi),
+             colour = "red", size = 4.2, vjust = 1, fontface = "bold") +
+
+    annotate("text", x = x_lim[1], y = demo_cl, hjust = 0, vjust = -0.6,
+             colour = "#0072B2", size = 3.8,
+             label = sprintf("Final scan = %.1f CL", demo_cl)) +
+
+    #coord_cartesian(xlim = x_lim, ylim = y_lim) +
+    scale_x_continuous(
+    breaks = c(min_adtime, seq(0, 30, 10)),
+    labels = c("A-", "0", "10", "20", "30")
+  ) +
+  scale_y_continuous(
+    limits = c(-5,175)
+  ) +
+    labs(y = "Centiloids", x = "Time from A+ at 20 CL (years)",
+         subtitle = sprintf("Example: %.1f CL at age %.1f  yrs, EAOA 95%% CI = %.1f-%.1f yrs",
+                            demo_cl, demo_age, eaoa_lo, eaoa_hi)) +#,
+         #caption  = sprintf("%d of %d replicate curves aligned. Red points = replicates nearest the 2.5th / 97.5th EAOA percentiles.",
+         #                   n_used, n_total)) +
+    theme_minimal() +
+    theme(axis.text = element_text(size = 14),
+          axis.title = element_text(size = 14),
+          plot.title = element_blank(),
+          plot.subtitle = element_text(size = 12),
+          plot.caption = element_text(size = 9, colour = "grey40"),
+          panel.grid.minor = element_blank(),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5))
+
+  print(p_ci_demo)
+
+  cat(sprintf("Demo participant %s: final %.1f CL at age %.1f\n",
+              as.character(demo_participant$subid[1]), demo_cl, demo_age))
+  cat(sprintf("  amyloid time at that CL: 2.5%% = %.2f, 97.5%% = %.2f (width %.2f yrs)\n",
+              t_lo, t_hi, t_hi - t_lo))
+  cat(sprintf("  EAOA 95%% CI: %.2f - %.2f years (width %.2f yrs); %d/%d replicates used\n",
+              eaoa_lo, eaoa_hi, eaoa_hi - eaoa_lo, n_used, n_total))
+
+  png(paste0(out_dir, "/AMY-TEMPOS-COMP_EAOA_CI_construction_example.png"),
+      res = 600, units = "in", width = 6.5, height = 5)
+  print(p_ci_demo)
+  dev.off()
+}
+
+```

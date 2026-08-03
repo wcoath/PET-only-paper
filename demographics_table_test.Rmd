@@ -1,0 +1,733 @@
+---
+title: "Cohort Demographics Table"
+output: powerpoint_presentation
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+
+# Set up
+
+```{r paths}
+root_dir = "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper"
+data_dir = paste0(root_dir,"/data")
+out_dir = paste0(root_dir,"/output")
+  
+knitr::opts_knit$set(root.dir = data_dir)
+#colour pallete
+cbbPalette <- c("#E69F00", "#56B4E9", "#009E73","#CC79A7","#D55E00","#999999", "#0072B2","darkgreen","coral1","#000000")
+
+```
+
+### Load in packages
+
+
+```{r packages}
+
+library(dplyr)
+library(tidyr)
+library(flextable)
+library(officer)
+```
+
+
+## Load data
+
+```{r}
+df.full <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_nomcsa.csv')) %>%
+  select(participant_id,cohort,pet_age,tracer,n_obs,proc,cl) %>%
+  pivot_wider(id_cols = participant_id:n_obs, names_from = proc, values_from = cl) %>%
+  mutate(amy_pos = WC>=20 & WCWM>=20) %>%
+  filter(!(participant_id=="WRAP0855" & pet_age==73.0))
+
+colnames(df.full)
+
+df.comparison <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_studycomparison.csv')) 
+
+demog.df <- read.csv(paste0(data_dir,'/demographics_20260501.csv')) %>%
+  mutate(cohort = ifelse(study=="WASHU","OASIS",
+                         ifelse(study=="ADNI","ADNI","WISC"
+                         )))
+cdr.df <- read.csv(paste0(data_dir,'/cdr_20260501.csv')) 
+
+
+df.full %>%
+  filter(cohort == "OASIS") %>%
+  group_by(participant_id) %>%
+  summarise(
+    n_scans       = n(),
+    n_unique_ages = n_distinct(pet_age),
+    min_age       = min(pet_age, na.rm = TRUE),
+    max_age       = max(pet_age, na.rm = TRUE),
+    duration      = max(pet_age, na.rm = TRUE) - min(pet_age, na.rm = TRUE),
+    tracers       = paste(sort(unique(tracer)), collapse = ", "),
+    .groups = "drop"
+  ) %>%
+  filter(n_scans > 1, duration < 0.5) %>%
+  arrange(duration)
+
+df.full %>%
+  filter(cohort == "OASIS") %>%
+  group_by(participant_id) %>%
+  summarise(
+    n_rows = n(),
+    n_obs_val = dplyr::first(n_obs),
+    .groups = "drop"
+  ) %>%
+  filter(n_obs_val > 1 & n_rows == 1)
+
+```
+
+
+
+```{r stats-setup}
+# -----------------------------------------------------------------------------
+# Statistical-test helpers used to compare each row across the three cohorts.
+#   Mean-based continuous rows -> one-way ANOVA (overall) + pairwise t-tests
+#   Median-based count rows    -> Kruskal-Wallis (overall) + pairwise Wilcoxon
+#   Categorical rows           -> chi-square (Fisher's exact when any expected
+#                                 count < 5); each category tested vs. the rest
+#                                 of that variable. Pairwise tests mirror these.
+# Pairwise p-values are Holm-adjusted and reported only when the omnibus p < alpha.
+# -----------------------------------------------------------------------------
+alpha           <- 0.05
+pairwise_adjust <- "holm"
+cohort_abbr     <- c(ADNI = "A", OASIS = "O", WISC = "W")
+
+fmt_p <- function(p) {
+  if (length(p) == 0 || is.na(p)) return("-")
+  if (p < 0.001) return("<0.001")
+  formatC(p, format = "f", digits = 3)
+}
+
+.pair_names <- function(pairs) {
+  vapply(pairs, function(pr) paste(cohort_abbr[pr], collapse = "\u2013"), character(1))
+}
+
+# --- Continuous: one-way ANOVA + pairwise two-sample t-tests ------------------
+test_cont_omnibus <- function(value, group) {
+  d <- data.frame(value = value, group = factor(group))
+  d <- d[!is.na(d$value) & !is.na(d$group), , drop = FALSE]
+  d$group <- droplevels(d$group)
+  if (nlevels(d$group) < 2) return(NA_real_)
+  tryCatch(summary(aov(value ~ group, data = d))[[1]][["Pr(>F)"]][1],
+           error = function(e) NA_real_)
+}
+
+test_cont_pairwise <- function(value, group) {
+  d <- data.frame(value = value, group = as.character(group))
+  d <- d[!is.na(d$value) & !is.na(d$group), , drop = FALSE]
+  pairs <- combn(cohort_levels, 2, simplify = FALSE)
+  ps <- vapply(pairs, function(pr) {
+    x <- d$value[d$group == pr[1]]; y <- d$value[d$group == pr[2]]
+    if (length(x) < 2 || length(y) < 2) return(NA_real_)
+    tryCatch(t.test(x, y)$p.value, error = function(e) NA_real_)
+  }, numeric(1))
+  ps <- p.adjust(ps, method = pairwise_adjust)
+  names(ps) <- .pair_names(pairs)
+  ps
+}
+
+# --- Continuous (rank-based): Kruskal-Wallis + pairwise Wilcoxon --------------
+test_kw_omnibus <- function(value, group) {
+  d <- data.frame(value = value, group = factor(group))
+  d <- d[!is.na(d$value) & !is.na(d$group), , drop = FALSE]
+  d$group <- droplevels(d$group)
+  if (nlevels(d$group) < 2) return(NA_real_)
+  tryCatch(kruskal.test(value ~ group, data = d)$p.value, error = function(e) NA_real_)
+}
+
+test_kw_pairwise <- function(value, group) {
+  d <- data.frame(value = value, group = as.character(group))
+  d <- d[!is.na(d$value) & !is.na(d$group), , drop = FALSE]
+  pairs <- combn(cohort_levels, 2, simplify = FALSE)
+  ps <- vapply(pairs, function(pr) {
+    x <- d$value[d$group == pr[1]]; y <- d$value[d$group == pr[2]]
+    if (length(x) < 1 || length(y) < 1) return(NA_real_)
+    tryCatch(suppressWarnings(wilcox.test(x, y)$p.value), error = function(e) NA_real_)
+  }, numeric(1))
+  ps <- p.adjust(ps, method = pairwise_adjust)
+  names(ps) <- .pair_names(pairs)
+  ps
+}
+
+# --- Categorical: chi-square with Fisher's-exact fallback --------------------
+cat_pval <- function(tb) {
+  if (any(dim(tb) < 2)) return(NA_real_)
+  suppressWarnings({
+    cs <- chisq.test(tb)
+    if (any(cs$expected < 5)) return(tryCatch(fisher.test(tb)$p.value, error = function(e) NA_real_))
+    cs$p.value
+  })
+}
+
+test_cat_omnibus <- function(binary, group) {
+  d <- data.frame(x = binary, group = as.character(group))
+  d <- d[!is.na(d$x) & !is.na(d$group), , drop = FALSE]
+  cat_pval(table(d$group, d$x))
+}
+
+test_cat_pairwise <- function(binary, group) {
+  d <- data.frame(x = binary, group = as.character(group))
+  d <- d[!is.na(d$x) & !is.na(d$group), , drop = FALSE]
+  pairs <- combn(cohort_levels, 2, simplify = FALSE)
+  ps <- vapply(pairs, function(pr) {
+    sub <- d[d$group %in% pr, , drop = FALSE]
+    cat_pval(table(sub$group, sub$x))
+  }, numeric(1))
+  ps <- p.adjust(ps, method = pairwise_adjust)
+  names(ps) <- .pair_names(pairs)
+  ps
+}
+
+# Format the pairwise string; only shown when the omnibus test is significant
+fmt_pairwise <- function(ps, overall_p) {
+  if (length(overall_p) == 0 || is.na(overall_p) || overall_p >= alpha) return("")
+  paste(paste0(names(ps), " ", vapply(ps, fmt_p, character(1))), collapse = "; ")
+}
+
+# --- Single entry point: returns pre-formatted p_overall / p_pairwise ---------
+# type: "anova" | "kruskal" (pass value + group) or "chisq" (pass binary + group)
+run_test <- function(type, value = NULL, group = NULL, binary = NULL) {
+  if (type == "anova") {
+    op <- test_cont_omnibus(value, group); pw <- test_cont_pairwise(value, group)
+  } else if (type == "kruskal") {
+    op <- test_kw_omnibus(value, group);   pw <- test_kw_pairwise(value, group)
+  } else {  # chisq
+    op <- test_cat_omnibus(binary, group); pw <- test_cat_pairwise(binary, group)
+  }
+  list(p_overall = fmt_p(op), p_pairwise = fmt_pairwise(pw, op))
+}
+
+# Convenience wrappers used in the table build
+stat_cont <- function(value, group, method = "anova") run_test(method, value = value, group = group)
+stat_cat  <- function(indicator, group)               run_test("chisq", binary = indicator, group = group)
+
+stats_footnote <- paste0(
+  "Cohort comparisons (p per row): continuous rows summarised by mean (SD) use one-way ",
+  "ANOVA (overall) with pairwise two-sample t-tests; count rows summarised by median (IQR) ",
+  "use Kruskal-Wallis with pairwise Wilcoxon tests. Categorical rows test that category's ",
+  "proportion across cohorts (category vs. the rest of the variable) by chi-square, with ",
+  "Fisher's exact substituted when any expected cell count < 5, plus analogous pairwise ",
+  "tests. Sex, race and Hispanic/Latino tests exclude missing values; APOE and CDR treat ",
+  "'Missing' as its own category. Pairwise p-values are Holm-adjusted and shown only when ",
+  "the overall p < ", formatC(alpha, format = "f", digits = 2),
+  " (A = ADNI, O = OASIS, W = WISC). Last CDR-Global is the CDR assessment nearest each ",
+  "participant's final amyloid PET scan."
+)
+```
+
+```{r build-table}
+# -----------------------------------------------------------------------------
+# 1. Define cohort order and inclusion (must appear in df.full)
+# -----------------------------------------------------------------------------
+cohort_levels <- c("ADNI", "OASIS", "WISC")
+
+included_ids <- unique(df.full$participant_id)
+
+demog <- demog.df %>%
+  filter(participant_id %in% included_ids) %>%
+  mutate(cohort = factor(cohort, levels = cohort_levels))
+
+# -----------------------------------------------------------------------------
+# 2. Per-participant final amyloid positivity (from max pet_age timepoint)
+# -----------------------------------------------------------------------------
+final_amy <- df.full %>%
+  group_by(participant_id) %>%
+  slice_max(pet_age, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(participant_id, amy_pos_final = amy_pos)
+
+# -----------------------------------------------------------------------------
+# 3. Per-participant tracer list (a participant may have several tracers)
+#    For "Radiotracer, n (%)" we count each unique participant-tracer pair.
+# -----------------------------------------------------------------------------
+tracer_long <- df.full %>%
+  distinct(participant_id, cohort, tracer) %>%
+  mutate(cohort = factor(cohort, levels = cohort_levels))
+
+# -----------------------------------------------------------------------------
+# 4. Per-participant n_obs and follow-up duration
+# -----------------------------------------------------------------------------
+participant_pet <- df.full %>%
+  group_by(participant_id, cohort) %>%
+  summarise(
+    n_timepoints  = n_distinct(pet_age),
+    follow_up_dur = max(pet_age, na.rm = TRUE) - min(pet_age, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(cohort = factor(cohort, levels = cohort_levels))
+
+# -----------------------------------------------------------------------------
+# 5. Last CDR-Global per participant = the CDR assessment whose age_at_appointment
+#    is closest to that participant's final amyloid PET scan (max pet_age).
+# -----------------------------------------------------------------------------
+# Age of each participant's final amyloid PET scan
+final_pet_age <- df.full %>%
+  group_by(participant_id) %>%
+  summarise(pet_age_final = max(pet_age, na.rm = TRUE), .groups = "drop")
+
+final_cdr <- cdr.df %>%
+  filter(participant_id %in% included_ids) %>%
+  filter(!is.na(age_at_appointment),
+         !is.na(global_cdr), as.character(global_cdr) != "") %>%
+  inner_join(final_pet_age, by = "participant_id") %>%
+  mutate(age_diff = abs(age_at_appointment - pet_age_final)) %>%
+  group_by(participant_id) %>%
+  # closest appointment; ties broken toward the later (post-PET) appointment
+  arrange(age_diff, desc(age_at_appointment), .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(participant_id, final_cdr = global_cdr)
+
+# -----------------------------------------------------------------------------
+# Helper formatters
+# -----------------------------------------------------------------------------
+fmt_mean_sd <- function(x, digits = 1) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return("-")
+  sprintf(paste0("%.", digits, "f (%.", digits, "f)"), mean(x), sd(x))
+}
+
+fmt_mean_sd_range <- function(x, digits = 1) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return("-")
+  sprintf(paste0("%.", digits, "f (%.", digits, "f, [%.", digits, "f-%.", digits, "f])"),
+          mean(x), sd(x), min(x), max(x))
+}
+
+fmt_median_iqr_range <- function(x, digits = 1) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return("-")
+  q <- quantile(x, c(0.25, 0.75), na.rm = TRUE)
+  sprintf(paste0("%.", digits, "f (%.", digits, "f-%.", digits, "f, [%.", digits, "f-%.", digits, "f])"),
+          median(x), q[1], q[2], min(x), max(x))
+}
+
+fmt_n_pct <- function(n, total) {
+  if (total == 0) return("-")
+  sprintf("%d (%.1f)", n, 100 * n / total)
+}
+
+# Count n (%) with a custom denominator per cohort (for variables with missing data)
+count_logical_custom_denom <- function(df, cond_expr, denom_df) {
+  df %>%
+    group_by(cohort, .drop = FALSE) %>%
+    summarise(n = sum({{ cond_expr }}, na.rm = TRUE), .groups = "drop") %>%
+    left_join(denom_df, by = "cohort") %>%
+    mutate(val = mapply(fmt_n_pct, n, total)) %>%
+    select(cohort, val)
+}
+
+# Count n (%) of a logical/condition within each cohort
+count_logical_by_cohort <- function(df, cond_var, denom_by_cohort) {
+  df %>%
+    group_by(cohort, .drop = FALSE) %>%
+    summarise(n = sum({{ cond_var }}, na.rm = TRUE), .groups = "drop") %>%
+    left_join(denom_by_cohort, by = "cohort") %>%
+    mutate(val = mapply(fmt_n_pct, n, total)) %>%
+    select(cohort, val)
+}
+
+# Pivot a per-cohort summary tibble (cohort, val) to a one-row data frame.
+# p_overall / p_pairwise are optional pre-formatted strings from run_test().
+row_from_summary <- function(label, sub, summary_df, p_overall = "", p_pairwise = "") {
+  wide <- summary_df %>%
+    complete(cohort = factor(cohort_levels, levels = cohort_levels),
+             fill = list(val = "-")) %>%
+    pivot_wider(names_from = cohort, values_from = val)
+  tibble(
+    Characteristic = label,
+    Subcategory    = sub,
+    ADNI  = wide$ADNI  %||% "-",
+    OASIS = wide$OASIS %||% "-",
+    WISC  = wide$WISC  %||% "-",
+    p_overall  = p_overall,
+    p_pairwise = p_pairwise
+  )
+}
+
+# null-coalescing helper
+`%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
+
+# -----------------------------------------------------------------------------
+# Cohort denominators (n)
+# -----------------------------------------------------------------------------
+n_by_cohort <- demog %>%
+  group_by(cohort, .drop = FALSE) %>%
+  summarise(total = n(), .groups = "drop")
+
+# Non-missing denominators for variables with potential missingness
+n_sex_nonmiss <- demog %>%
+  filter(!is.na(sex) & sex != "") %>%
+  group_by(cohort, .drop = FALSE) %>%
+  summarise(total = n(), .groups = "drop")
+
+n_race_nonmiss <- demog %>%
+  filter(!is.na(race) & race != "") %>%
+  group_by(cohort, .drop = FALSE) %>%
+  summarise(total = n(), .groups = "drop")
+
+n_hisp_nonmiss <- demog %>%
+  filter(!is.na(hisp_latino) & hisp_latino != "") %>%
+  group_by(cohort, .drop = FALSE) %>%
+  summarise(total = n(), .groups = "drop")
+
+n_row <- n_by_cohort %>%
+  mutate(val = as.character(total)) %>%
+  select(cohort, val)
+
+# -----------------------------------------------------------------------------
+# Build each row
+# -----------------------------------------------------------------------------
+rows <- list()
+
+rows[[length(rows)+1]] <- row_from_summary("n", "", n_row)
+
+# Baseline age
+rows[[length(rows)+1]] <- local({
+  st <- stat_cont(demog$age_amy_baseline, demog$cohort, "anova")
+  row_from_summary(
+    "Baseline age, mean (SD) years", "",
+    demog %>% group_by(cohort, .drop = FALSE) %>%
+      summarise(val = fmt_mean_sd(age_amy_baseline), .groups = "drop"),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+# Last age
+rows[[length(rows)+1]] <- local({
+  st <- stat_cont(demog$age_amy_last, demog$cohort, "anova")
+  row_from_summary(
+    "Last age, mean (SD) years", "",
+    demog %>% group_by(cohort, .drop = FALSE) %>%
+      summarise(val = fmt_mean_sd(age_amy_last), .groups = "drop"),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+# Female sex
+rows[[length(rows)+1]] <- local({
+  d_sex <- demog %>% filter(!is.na(sex) & sex != "")
+  st <- stat_cat(tolower(as.character(d_sex$sex)) %in% c("f", "female"), d_sex$cohort)
+  row_from_summary(
+    "Female Sex, n (%)", "",
+    count_logical_custom_denom(
+      d_sex,
+      tolower(as.character(sex)) %in% c("f", "female"),
+      n_sex_nonmiss
+    ),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+# Race (sub-rows)
+race_levels <- c(
+  "White" = "White",
+  "Black" = "Black",
+  "Asian" = "Asian",
+  "American Indian/Alaskan" = "Am Indian/Alaskan",
+  "Hawaiian/Other Pacific Island" = "Hawaiian/Other PI",
+  "More than one" = "More than one"
+)
+
+for (i in seq_along(race_levels)) {
+  lab <- if (i == 1) "Race, n (%)" else ""
+  target <- race_levels[i]
+  d_race <- demog %>% filter(!is.na(race) & race != "")
+  st <- stat_cat(d_race$race == target, d_race$cohort)
+  rows[[length(rows)+1]] <- row_from_summary(
+    lab, names(race_levels)[i],
+    count_logical_custom_denom(
+      d_race,
+      race == target,
+      n_race_nonmiss
+    ),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+}
+
+# Hispanic/Latino
+rows[[length(rows)+1]] <- local({
+  hisp_yes <- c("yes", "y", "true", "1", "hispanic", "hispanic/latino")
+  d_hisp <- demog %>% filter(!is.na(hisp_latino) & hisp_latino != "")
+  st <- stat_cat(tolower(as.character(d_hisp$hisp_latino)) %in% hisp_yes, d_hisp$cohort)
+  row_from_summary(
+    "Hispanic/Latino, n (%)", "",
+    count_logical_custom_denom(
+      d_hisp,
+      tolower(as.character(hisp_latino)) %in% hisp_yes,
+      n_hisp_nonmiss
+    ),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+# Education
+rows[[length(rows)+1]] <- local({
+  st <- stat_cont(demog$education, demog$cohort, "anova")
+  row_from_summary(
+    "Education, mean (SD) years", "",
+    demog %>% group_by(cohort, .drop = FALSE) %>%
+      summarise(val = fmt_mean_sd(education), .groups = "drop"),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+# APOE genotype (sub-rows)
+apoe_levels <- c("e2e2", "e2e3", "e2e4", "e3e3", "e3e4", "e4e4", "Missing")
+
+for (i in seq_along(apoe_levels)) {
+  lab <- if (i == 1) "APOE genotype" else ""
+  geno <- apoe_levels[i]
+  if (geno == "Missing") {
+    ind <- is.na(demog$apoe_geno) | demog$apoe_geno == "" | tolower(demog$apoe_geno) == "missing"
+  } else {
+    ind <- !is.na(demog$apoe_geno) & tolower(demog$apoe_geno) == tolower(geno)
+  }
+  st <- stat_cat(ind, demog$cohort)
+  rows[[length(rows)+1]] <- row_from_summary(
+    lab, geno,
+    if (geno == "Missing") {
+      count_logical_by_cohort(demog, is.na(apoe_geno) | apoe_geno == "" | tolower(apoe_geno) == "missing", n_by_cohort)
+    } else {
+      count_logical_by_cohort(demog, !is.na(apoe_geno) & tolower(apoe_geno) == tolower(geno), n_by_cohort)
+    },
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+}
+
+# Last CDR-Global (sub-rows) — CDR nearest each participant's final amyloid PET
+cdr_levels <- c("0", "0.5", "1", "2", "3", "Missing")
+
+demog_cdr <- demog %>% left_join(final_cdr, by = "participant_id")
+
+for (i in seq_along(cdr_levels)) {
+  lab <- if (i == 1) "Last CDR-Global, n (%)" else ""
+  lv  <- cdr_levels[i]
+  if (lv == "Missing") {
+    ind <- is.na(demog_cdr$final_cdr)
+  } else {
+    ind <- !is.na(demog_cdr$final_cdr) &
+      as.numeric(as.character(demog_cdr$final_cdr)) == as.numeric(lv)
+  }
+  st <- stat_cat(ind, demog_cdr$cohort)
+  rows[[length(rows)+1]] <- row_from_summary(
+    lab, lv,
+    if (lv == "Missing") {
+      count_logical_by_cohort(demog_cdr, is.na(final_cdr), n_by_cohort)
+    } else {
+      count_logical_by_cohort(demog_cdr, !is.na(final_cdr) & as.numeric(final_cdr) == as.numeric(lv), n_by_cohort)
+    },
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+}
+
+# -----------------------------------------------------------------------------
+# Radiotracer rows: single tracers + any multi-tracer combinations that appear
+# Denominator = number of participants (each counted once based on their
+# unique set of tracers across all timepoints).
+# -----------------------------------------------------------------------------
+
+# Per-participant tracer set (sorted, collapsed to a single label)
+participant_tracer_set <- df.full %>%
+  distinct(participant_id, cohort, tracer) %>%
+  group_by(participant_id, cohort) %>%
+  summarise(
+    tracer_set = paste(sort(unique(tracer)), collapse = " + "),
+    n_tracers  = n_distinct(tracer),
+    .groups = "drop"
+  ) %>%
+  mutate(cohort = factor(cohort, levels = cohort_levels))
+
+# Single-tracer rows (always show all four, even if 0)
+single_tracers <- c("FBB", "FBP", "NAV4694", "PiB")
+
+# Multi-tracer combos that actually appear in the data
+multi_combos <- participant_tracer_set %>%
+  filter(n_tracers > 1) %>%
+  count(tracer_set, name = "n_participants") %>%
+  arrange(desc(n_participants)) %>%
+  pull(tracer_set)
+
+# Denominator: total participants per cohort (already computed as n_by_cohort)
+
+# Single-tracer rows
+for (i in seq_along(single_tracers)) {
+  lab <- if (i == 1) "Radiotracer, n (%)" else ""
+  tr  <- single_tracers[i]
+  st <- stat_cat(participant_tracer_set$tracer_set == tr, participant_tracer_set$cohort)
+  rows[[length(rows)+1]] <- row_from_summary(
+    lab, tr,
+    count_logical_custom_denom(
+      participant_tracer_set,
+      tracer_set == tr,
+      n_by_cohort
+    ),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+}
+
+# Multi-tracer combo rows (only those that appear)
+for (combo in multi_combos) {
+  st <- stat_cat(participant_tracer_set$tracer_set == combo, participant_tracer_set$cohort)
+  rows[[length(rows)+1]] <- row_from_summary(
+    "", combo,
+    count_logical_custom_denom(
+      participant_tracer_set,
+      tracer_set == combo,
+      n_by_cohort
+    ),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+}
+
+# A+ (final timepoint amyloid positivity)
+demog_amy <- demog %>% left_join(final_amy, by = "participant_id")
+
+rows[[length(rows)+1]] <- local({
+  st <- stat_cat(!is.na(demog_amy$amy_pos_final) & demog_amy$amy_pos_final, demog_amy$cohort)
+  row_from_summary(
+    "A+, n (%)", "",
+    count_logical_by_cohort(demog_amy, isTRUE(amy_pos_final) | amy_pos_final == TRUE, n_by_cohort),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+# Longitudinal PET (>1 timepoint)
+rows[[length(rows)+1]] <- local({
+  st <- stat_cat(participant_pet$n_timepoints > 1, participant_pet$cohort)
+  row_from_summary(
+    "Longitudinal PET (>1 timepoint), n (%)", "",
+    count_logical_by_cohort(participant_pet, n_timepoints > 1, n_by_cohort),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+# Longitudinal-only subset for the two follow-up rows below
+participant_pet_long <- participant_pet %>% filter(n_timepoints > 1)
+
+# n timepoints for longitudinal participants — median (IQR, [range]) -> Kruskal-Wallis
+rows[[length(rows)+1]] <- local({
+  st <- stat_cont(participant_pet_long$n_timepoints, participant_pet_long$cohort, "kruskal")
+  row_from_summary(
+    "n timepoints for longitudinal participants, median (IQR, [range])", "",
+    participant_pet_long %>%
+      group_by(cohort, .drop = FALSE) %>%
+      summarise(val = fmt_median_iqr_range(n_timepoints, digits = 0), .groups = "drop"),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+# Follow-up duration — mean (SD, [range]); only among longitudinal participants -> ANOVA
+rows[[length(rows)+1]] <- local({
+  st <- stat_cont(participant_pet_long$follow_up_dur, participant_pet_long$cohort, "anova")
+  row_from_summary(
+    "Follow-up duration, mean (SD, [range])", "",
+    participant_pet_long %>%
+      group_by(cohort, .drop = FALSE) %>%
+      summarise(val = fmt_mean_sd_range(follow_up_dur, digits = 1), .groups = "drop"),
+    p_overall = st$p_overall, p_pairwise = st$p_pairwise
+  )
+})
+
+tbl <- bind_rows(rows)
+```
+
+
+```{r missing}
+# -----------------------------------------------------------------------------
+# Missingness summary for footnote (Race, Hispanic/Latino, Education, Sex)
+# -----------------------------------------------------------------------------
+missing_summary <- demog %>%
+  group_by(cohort, .drop = FALSE) %>%
+  summarise(
+    Race        = sum(is.na(race) | race == ""),
+    `Hispanic/Latino` = sum(is.na(hisp_latino) | hisp_latino == ""),
+    Education   = sum(is.na(education)),
+    Sex         = sum(is.na(sex) | sex == ""),
+    .groups = "drop"
+  )
+
+# Build a compact footnote string, only mentioning variables with any missing
+missing_parts <- c()
+for (var in c("Race", "Hispanic/Latino", "Education", "Sex")) {
+  per_cohort <- missing_summary %>%
+    filter(.data[[var]] > 0) %>%
+    mutate(txt = paste0(cohort, "=", .data[[var]]))
+  if (nrow(per_cohort) > 0) {
+    missing_parts <- c(missing_parts, paste0(var, " (", paste(per_cohort$txt, collapse = ", "), ")"))
+  }
+}
+missing_footnote <- if (length(missing_parts) > 0) {
+  paste0("Missing data: ", paste(missing_parts, collapse = "; "), ".")
+} else {
+  NULL
+}
+```
+
+```{r render-table}
+# -----------------------------------------------------------------------------
+# Render with flextable. Two left columns: Characteristic + Subcategory.
+# Merge vertically on repeated Characteristic labels (Race / APOE / CDR / Tracer).
+# -----------------------------------------------------------------------------
+
+# Replace empty Characteristic cells with the value above so merge_v works
+tbl_render <- tbl
+for (i in seq_len(nrow(tbl_render))) {
+  if (tbl_render$Characteristic[i] == "" && i > 1) {
+    tbl_render$Characteristic[i] <- tbl_render$Characteristic[i - 1]
+  }
+}
+
+ft <- flextable(tbl_render) %>%
+  set_header_labels(
+    Characteristic = "Characteristic",
+    Subcategory    = "",
+    ADNI  = "ADNI",
+    OASIS = "OASIS",
+    WISC  = "WISC",
+    p_overall  = "p (overall)",
+    p_pairwise = "Pairwise p"
+  ) %>%
+  add_header_row(values = c("", "", "Cohort", "Cohort", "Cohort", "", ""), top = TRUE) %>%
+  merge_at(i = 1, j = 3:5, part = "header") %>%
+  merge_v(j = "Characteristic") %>%
+  theme_box() %>%
+  align(align = "left", part = "all") %>%
+  align(j = 3:6, align = "center", part = "all") %>%
+  valign(valign = "top", part = "body") %>%
+  fontsize(size = 9, part = "all") %>%
+  bold(part = "header") %>%
+  autofit()
+
+# Footnotes: missing-data summary (if any) + statistical-test methods
+footer_lines <- character(0)
+if (!is.null(missing_footnote)) footer_lines <- c(footer_lines, missing_footnote)
+footer_lines <- c(footer_lines, stats_footnote)
+
+ft <- ft %>%
+  add_footer_lines(values = footer_lines) %>%
+  fontsize(size = 8, part = "footer") %>%
+  italic(part = "footer")
+
+ft
+```
+
+
+```{r output}
+
+read_pptx() %>%
+  add_slide(layout = "Title and Content", master = "Office Theme") %>%
+  ph_with(value = ft, location = ph_location_type(type = "body")) %>%
+  print(target = file.path(out_dir, "full_demographics_table_test.pptx"))
+
+
+read_docx() %>%
+  body_add_flextable(ft) %>%
+  print(target = file.path(out_dir, "full_demographics_table_test.docx"))
+```
+

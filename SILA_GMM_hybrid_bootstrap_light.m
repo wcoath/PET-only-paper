@@ -39,6 +39,15 @@ function [boot_tsila, boot_tdrs, boot_onsets, boot_data, ci_table, boot_gmm] = .
 %   'sk'            - fixed LOESS smoothing kernel passed to SILA (default: auto)
 %   'align_event'   - alignment event for SILA_estimate: 'first','last','all' (default: 'last')
 %   'truncate_aget0'- truncation option for SILA_estimate: 'yes' or 'no' (default: 'yes')
+%   'extrap_years'  - extrapolation window passed to SILA_estimate. Either:
+%                       * a positive numeric scalar (the same fixed window is
+%                         used for every replicate), or
+%                       * the string 'max_adtime', in which case each
+%                         replicate uses extrap_years = max(tsila_b.adtime)
+%                         for THAT replicate's fitted curve. This mirrors
+%                         sila_final_full_pooled_single.m, where the single
+%                         fit is estimated with extrap_years = max(tsila.adtime).
+%                     Default: 3 (matches SILA_estimate's own default).
 %   'verbose'       - print progress to console: true/false (default: true)
 %   'use_gmm'       - if true, fit a 2-component GMM per replicate to derive
 %                     the threshold (mu_low + 2*sigma_low). Automatically
@@ -111,6 +120,9 @@ addParameter(p, 'sigma_frac',     0.05,   @(x) isnumeric(x) && isscalar(x));
 addParameter(p, 'sk',             [],     @(x) isnumeric(x));
 addParameter(p, 'align_event',    'last', @(x) ismember(x, {'first','last','all'}));
 addParameter(p, 'truncate_aget0', 'yes',  @(x) ismember(x, {'yes','no'}));
+addParameter(p, 'extrap_years',   3, ...
+    @(x) (isnumeric(x) && isscalar(x) && x > 0) || ...
+         ((ischar(x) || isstring(x)) && any(strcmpi(string(x), "max_adtime"))));
 addParameter(p, 'verbose',        true,   @(x) islogical(x));
 addParameter(p, 'use_gmm',        false,  @(x) islogical(x) && isscalar(x));
 addParameter(p, 'gmm_n_sd',       2,      @(x) isnumeric(x) && isscalar(x));
@@ -377,6 +389,21 @@ for b = 1:B
     boot_tdrs_list{b}  = tdrs_b;
 
     % ------------------------------------------------------------------
+    % 3e-bis. RESOLVE THE PER-REPLICATE EXTRAPOLATION WINDOW
+    %     A numeric 'extrap_years' is used unchanged for every replicate.
+    %     The string 'max_adtime' instead sets the window to this
+    %     replicate's full modelled time span, max(tsila_b.adtime),
+    %     reproducing sila_final_full_pooled_single.m where the single
+    %     fit uses extrap_years = max(tsila.adtime).
+    % ------------------------------------------------------------------
+    if (ischar(opts.extrap_years) || isstring(opts.extrap_years)) ...
+            && strcmpi(string(opts.extrap_years), "max_adtime")
+        extyrs_b = max(tsila_b.adtime);
+    else
+        extyrs_b = opts.extrap_years;
+    end
+
+    % ------------------------------------------------------------------
     % 3f. ESTIMATE SUBJECT-LEVEL ONSET AGES
     %     SILA_estimate is called on the FULL bootstrap dataset (including
     %     single-timepoint subjects) so that all subjects receive an onset
@@ -389,7 +416,8 @@ for b = 1:B
     try
         onset_b = SILA_estimate(tsila_b, df_b_age, df_b_val_noisy, df_b_subid, ...
             'align_event',    opts.align_event, ...
-            'truncate_aget0', opts.truncate_aget0);
+            'truncate_aget0', opts.truncate_aget0, ...
+            'extrap_years',   extyrs_b);
     catch ME
         if opts.verbose
             fprintf('  Replicate %3d: SILA_estimate failed (%s), skipping.\n', b, ME.message);

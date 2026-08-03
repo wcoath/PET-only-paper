@@ -1,0 +1,281 @@
+---
+title: "Prep data survival"
+author: "William Coath"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# Set up
+
+```{r paths}
+root_dir = "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper"
+data_dir = paste0(root_dir,"/data")
+out_dir = paste0(root_dir,"/output")
+  
+knitr::opts_knit$set(root.dir = data_dir)
+#colour pallete
+cbbPalette <- c("#E69F00", "#56B4E9", "#009E73","#CC79A7","#D55E00","#999999", "#0072B2","darkgreen","coral1","#000000")
+
+COHORT_COLS <- c(ADNI   = "#0072B2",
+                 OASIS  = "#D55E00",
+                 WISC   = "#009E73")
+
+```
+
+### Load in packages
+
+
+```{r packages}
+library(tidyverse)
+library(ggpubr)
+library(gtsummary)
+library(ggpmisc)
+```
+
+
+## Load data
+
+```{r}
+df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_finalfull_demog.csv')) %>%
+    filter(proc == "TEMPOS-COMP", drop_flag==0) %>%
+    select(participant_id,subid,pet_age,cl,cohort,tracer,proc,sex,apoe_geno,apoe4_status,education,race,education_grp) %>%
+    arrange(participant_id,pet_age) %>%
+    group_by(participant_id) %>%
+    mutate(first_age = min(pet_age),last_age = max(pet_age),
+           first_cl = first(cl), last_cl = last(cl),
+           amy_status_last = ifelse(last_cl>=20,"positive","negative")) %>%
+    ungroup() %>%
+    rename(processing=proc) %>%
+    select(-pet_age,-cl) %>%
+    distinct()
+
+
+onset.ci.df <- read.csv(paste0(out_dir,'/final_full_pooled_bootstrap/realign_full_sample/wcwm_final_pooled_bootstrap_ci_table.csv')) %>%
+  rename(subid=orig_subid)
+onset.est.df <- read.csv(paste0(out_dir,'/final_full_pooled_models/realign_full_sample/wcwm_final_pooled_single_onsets_realigned.csv'))%>%
+  rename(subid=orig_subid) 
+
+onset.df <- left_join(onset.est.df,onset.ci.df) %>%
+  rename(boot_mean_estaget0=mean,
+         boot_median_estaget0=median,
+         boot_lower_estaget0=lower,
+         boot_upper_estaget0=upper,
+         boot_ci_length=ci_length
+         )
+
+df <- left_join(df,onset.df, by = "subid")
+
+df[df == "missing"] <- ""
+
+adi.df <- read.csv(paste0(data_dir,'/merged_demographics_20260615.csv')) %>%
+  rename(participant_id=uid) %>%
+  select(participant_id,adi_state,adi_national) %>%
+  filter(!grepl("ADNI",participant_id))
+
+adni_adi.df <- read.csv(paste0(data_dir,'/ADI_17Jun2026.csv')) %>%
+  mutate(participant_id = paste0("ADNI",PTID)) %>%
+  filter(!is.na(ADINATIONAL) & ADINATIONAL!="") %>%
+  group_by(participant_id) %>%
+  filter(ADIDATE == min(ADIDATE)) %>%
+  ungroup() %>%
+  select(participant_id,ADISTATE,ADINATIONAL) %>%
+  rename(adi_state=ADISTATE, adi_national=ADINATIONAL)
+
+adi.df <- rbind(adi.df,adni_adi.df)
+  
+
+df <- left_join(df,adi.df) %>%
+  mutate(adi_national = as.numeric(gsub("%","",adi_national))) %>%
+  mutate(adi_national_grp = ifelse(adi_national < 20,"low",
+                                   ifelse(adi_national >= 20 & adi_national < 50, "medium", 
+                                      ifelse(adi_national >= 50, "high", NA)))) %>%
+   mutate(adi_national_quintile = ifelse(adi_national < 20,1,
+                                   ifelse(adi_national >= 20 & adi_national < 40, 2, 
+                                           ifelse(adi_national >= 40 & adi_national < 60, 3, 
+                                                   ifelse(adi_national >= 60 & adi_national < 80, 4, 
+                                                      ifelse(adi_national >= 80, 5, NA))))))
+
+  
+df %>%
+  group_by(cohort) %>%
+  summarise(
+    total_rows = n(),
+    missing_national = sum(is.na(adi_national) | adi_national==""),
+    missing_state = sum(is.na(adi_state) | adi_state=="")
+  )
+
+df %>%
+  group_by(cohort, adi_national_grp) %>%
+  summarise(n = n()) 
+
+df %>%
+  group_by(adi_national_grp) %>%
+  summarise(n = n()) 
+
+df %>%
+  group_by(adi_national_quintile) %>%
+  summarise(n = n()) 
+
+
+
+ggplot(df, aes(x = adi_national, fill = cohort)) +
+  geom_histogram(position = "identity", alpha = 0.5, binwidth = 20, color = "white") +
+  #scale_x_continuous(limits = c(0,100)) +
+  labs(title = "Overlaid Grouped Histogram", x = "ADI national percentile", y = "Count") +
+  theme_minimal()
+
+
+#find cdr closest to first and last scan
+cdr.df <- read.csv(paste0(data_dir,'/cdr_20260501.csv')) %>%
+  rename(age_at_cdr=age_at_appointment) %>%
+  select(participant_id,age_at_cdr,global_cdr,sum_cdr) %>%
+  filter(!is.na(age_at_cdr))   # need a valid age to measure distance
+
+# CDR record whose age_at_cdr is closest to each participant's FIRST scan age.
+# first_cdr_age_diff = age_at_cdr - first_age (in whatever units age is, i.e. years):
+#   positive => the closest CDR was AFTER  the first scan
+#   negative => the closest CDR was BEFORE the first scan
+first_cdr.df <- df %>%
+  select(participant_id, first_age) %>%
+  distinct() %>%
+  inner_join(cdr.df, by = "participant_id") %>%
+  mutate(first_cdr_age_diff = age_at_cdr - first_age) %>%
+  group_by(participant_id) %>%
+  slice_min(abs(first_cdr_age_diff), n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(participant_id,
+         first_global_cdr = global_cdr,
+         first_sum_cdr    = sum_cdr,
+         first_cdr_age_diff)
+
+# CDR record whose age_at_cdr is closest to each participant's LAST scan age.
+last_cdr.df <- df %>%
+  select(participant_id, last_age) %>%
+  distinct() %>%
+  inner_join(cdr.df, by = "participant_id") %>%
+  mutate(last_cdr_age_diff = age_at_cdr - last_age) %>%
+  group_by(participant_id) %>%
+  slice_min(abs(last_cdr_age_diff), n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(participant_id,
+         last_global_cdr = global_cdr,
+         last_sum_cdr    = sum_cdr,
+         last_cdr_age_diff)
+
+df <- df %>%
+  left_join(first_cdr.df, by = "participant_id") %>%
+  left_join(last_cdr.df,  by = "participant_id")
+
+write.csv(df,paste0(data_dir,'/wcwm_pooled_survival_dataset_ADI_CDR.csv'),row.names = F)
+
+
+
+```
+
+
+## CDR at last scan — availability and distribution
+
+For everything below, the CDR closest to the last scan is treated as usable only when it
+falls within 2 years of that scan (i.e. `abs(last_cdr_age_diff) <= 2`). Records further away
+are excluded and counted separately, alongside participants with no CDR at all (missing).
+
+```{r cdr-last-availability}
+# Per-cohort accounting: usable last CDR vs missing (no CDR) vs >2y from scan.
+# n_missing + n_gt2yr + n_usable == n_total
+cdr_last_avail <- df %>%
+  group_by(cohort) %>%
+  summarise(
+    n_total   = n(),
+    n_missing = sum(is.na(last_global_cdr)),                    # no CDR record at all
+    n_gt2yr   = sum(abs(last_cdr_age_diff) > 2, na.rm = TRUE),  # closest CDR >2y from last scan
+    n_usable  = sum(abs(last_cdr_age_diff) <= 2, na.rm = TRUE), # closest CDR within 2y
+    .groups = "drop"
+  ) %>%
+  mutate(pct_usable = round(100 * n_usable / n_total, 1))
+
+cdr_last_avail
+
+# Overall number filtered out because the closest CDR is >2y from the last scan
+df %>% summarise(n_excluded_gt2yr = sum(abs(last_cdr_age_diff) > 2, na.rm = TRUE))
+```
+
+```{r cdr-last-crosstab}
+# Keep only usable last CDRs (within 2y of the last scan) for the tables/plots below
+cdr_last_valid <- df %>%
+  filter(!is.na(last_global_cdr), abs(last_cdr_age_diff) <= 2) %>%
+  mutate(last_global_cdr = factor(last_global_cdr,
+                                  levels = sort(unique(last_global_cdr))))
+
+# n and % of each last_global_cdr level WITHIN cohort (column %)
+cdr_last_valid %>%
+  count(cohort, last_global_cdr, .drop = FALSE) %>%
+  group_by(cohort) %>%
+  mutate(pct = round(100 * n / sum(n), 1)) %>%
+  ungroup()
+
+# Same as a formatted cross-tab: n (column %) by cohort
+cdr_last_valid %>%
+  tbl_cross(
+    row     = last_global_cdr,
+    col     = cohort,
+    percent = "column",
+    label   = last_global_cdr ~ "Global CDR (last)",
+    missing = "no"
+  ) %>%
+  bold_labels()
+```
+
+```{r cdr-last-hist-cohort, fig.width=9, fig.height=4}
+# Distribution of last Centiloid coloured by last global CDR, faceted by cohort.
+# position = "identity" + alpha matches the house style above; swap to "stack" or
+# "dodge" if the overlap gets hard to read with several CDR levels.
+ggplot(cdr_last_valid, aes(x = last_cl, fill = last_global_cdr)) +
+  geom_histogram(position = "stack", alpha = 1, binwidth = 10, color = "white") +
+  facet_wrap(~ cohort) +
+  scale_fill_manual(values = cbbPalette) +
+  labs(title = "Last Centiloid by last global CDR, faceted by cohort (CDR within 2y of scan)",
+       x = "Centiloid (last scan)", y = "Count", fill = "Global CDR (last)") +
+  theme_minimal()
+```
+
+
+```{r}
+ggplot(cdr_last_valid %>%
+         filter(last_global_cdr==0), aes(x = last_cl)) +
+  geom_histogram(position = "identity", alpha = 1, binwidth = 10, color = "white") +
+  facet_wrap(~ cohort) +
+  scale_fill_manual(values = cbbPalette) +
+  labs(title = "Last Centiloid for last global CDR==0, faceted by cohort (CDR within 2y of scan)",
+       x = "Centiloid (last scan)", y = "Count") +
+  theme_minimal()
+```
+
+```{r cdr-last-hist-tracer, fig.width=9, fig.height=4}
+# Same distribution, faceted by tracer instead of cohort
+ggplot(cdr_last_valid, aes(x = last_cl, fill = last_global_cdr)) +
+  geom_histogram(position = "stack", alpha = 1, binwidth = 10, color = "white") +
+  facet_wrap(~ tracer) +
+  scale_fill_manual(values = cbbPalette) +
+  labs(title = "Last Centiloid by last global CDR, faceted by tracer (CDR within 2y of scan)",
+       x = "Centiloid (last scan)", y = "Count", fill = "Global CDR (last)") +
+  theme_minimal()
+```
+
+```{r}
+ggplot(cdr_last_valid %>%
+         filter(last_global_cdr==0), aes(x = last_cl)) +
+  geom_histogram(position = "identity", alpha = 1, binwidth = 10, color = "white") +
+  facet_wrap(~ tracer) +
+  scale_fill_manual(values = cbbPalette) +
+  labs(title = "Last Centiloid for last global CDR==0, faceted by tracer (CDR within 2y of scan)",
+       x = "Centiloid (last scan)", y = "Count") +
+  theme_minimal()
+```

@@ -44,35 +44,6 @@ df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_nomcsa
   mutate(file_name = basename(pet_sum),
          file_name = gsub(".nii","",file_name))
 
-test.set.v2 <- read.csv(paste0(data_dir,'/PETsmooth_V2_test_set_estimate_fwhm-mm_20260430-151415.csv')) 
-
-test.set.v2 <- read.csv(paste0(data_dir,'/PETsmooth_V2_test_set.csv')) %>%
-  mutate(file_name = basename(pet_sum),
-         file_name = gsub(".nii","",file_name)) %>%
-  left_join(.,test.set.v2, by = "file_name") %>%
-  rename(resest_1_xy_v1=resest_1_xy,
-         resest_1_z_v1=resest_1_z,
-         resest_2_xy_v1=resest_2_xy,
-         resest_2_z_v1=resest_2_z,
-         resest_3_xy_v1=resest_4_xy,
-         resest_3_z_v1=resest_4_z,
-         resest_2_xy_v2=x,
-         resest_2_z_v2=z) %>%
-  select(participant_id,pet_age,tracer,cohort, file_name,
-         resest_1_xy_v1,resest_1_z_v1,
-         resest_2_xy_v1,resest_2_z_v1,
-         resest_3_xy_v1,resest_3_z_v1,
-         resest_2_xy_v2,resest_2_z_v2) %>%
-  mutate(resest_1_avg_v1= (resest_1_xy_v1^2 * resest_1_z_v1)^(1/3),
-         resest_2_avg_v1= (resest_2_xy_v1^2 * resest_2_z_v1)^(1/3),
-         resest_3_avg_v1= (resest_3_xy_v1^2 * resest_3_z_v1)^(1/3),
-         resest_2_avg_v2= (resest_2_xy_v2^2 * resest_2_z_v2)^(1/3)) %>%
-  mutate(reason = ifelse(resest_3_avg_v1<4,"3rd Low",
-                         ifelse(resest_3_avg_v1>9,"3rd High","Control"))) %>%
-  pivot_longer(cols = resest_1_xy_v1:resest_2_avg_v2,names_sep = "_",values_to = "fwhm_mm",names_to = c("type","estorder","plane","version")) %>%
-  mutate(estorder = factor(estorder, levels = c(1,2,3), labels = c("1st","2nd","3rd"))) %>%
-  mutate(version = factor(version, levels = c("v1","v2"), labels = c("v1","v2")))
-
 ```
 
 
@@ -111,6 +82,7 @@ estres.bl.df %>%
 
 
 ## plot
+
 1st, 2nd and 3rd estimates geometric mean
 
 ```{r}
@@ -404,20 +376,349 @@ out_pptx
 ```
 
 
-## check out v1 vs v2
+## Compare different versions of PETsmooth
+
+We have 1) the original full run (pre-release version), 2) the release version 1 (just renamed 'specfit' from pre-release, should have identical functionality) and 3) test set with the updated release v2 'viz' version with different masking procedure to test against. 
+
+First import the two test set versions. This is made up of 200 scans with a mix of issues and normal cases. Includes some MCSA so import that full set as well.
+
+Analysis plan:
+1) confirm that estimates and CL values from the full run and release v1 are identical.
+2) compare 1, 2, 3 estimates in release v2 to the original full. Should be almost the same in non-problem cases and hopefully help problem cases.
+
 
 ```{r}
 
-test.set.v2$reason <- factor(test.set.v2$reason, levels = c("3rd Low","3rd High","Control"))
-test.set.v2$cohort <- factor(test.set.v2$cohort, levels = c("ADNI","OASIS","MCSA","WISC"))
+test.set.orig <- read.csv(paste0(data_dir,'/archive/MR-free_suvr_cl_combined_full_adjustment.csv')) %>% #mcsa included
+  filter(proc=="WCWM") %>%
+  select(-resest_3_xy,-resest_3_z) %>%
+  rename(resest_3_xy=resest_4_xy,resest_3_z=resest_4_z) %>%
+   mutate(resest_1_avg= (resest_1_xy^2 * resest_1_z)^(1/3),
+          resest_2_avg= (resest_2_xy^2 * resest_2_z)^(1/3),
+          resest_3_avg= (resest_3_xy^2 * resest_3_z)^(1/3),
+          applied_total_xy = sqrt(applied_1_xy^2 + ifelse(is.nan(applied_2_xy), 0, applied_2_xy)^2),
+          applied_total_z = sqrt(applied_1_z^2 + ifelse(is.nan(applied_2_z), 0, applied_2_z)^2)
+          ) %>%
+  mutate(resest_version="orig") %>%
+  select(participant_id,pet_age,tracer,num_frames_img,pet_nifti,resest_version,
+         resest_1_xy,resest_1_z,resest_1_avg,applied_1_xy,applied_1_z,
+         resest_2_xy,resest_2_z,resest_2_avg,applied_2_xy,applied_2_z,
+         resest_3_xy,resest_3_z,resest_3_avg,
+         applied_total_xy,applied_total_z,
+         status,cl) 
 
-p <- test.set.v2 %>%
+cl.conv.df <- read.csv(paste0(data_dir,'/AMY-TEMPOS_suvr_to_centiloid_conversion.csv')) %>%
+  separate_wider_delim(window, delim = "_", names = c("target_window_start", "target_window_end")) %>%
+  mutate(target_window_start = as.integer(target_window_start),
+         target_window_end = as.integer(target_window_end)
+         ) %>%
+  select(tracer,reference_roi,target_window_start,target_window_end,slope,intercept)
+
+test.set.release1 <- read.csv(paste0(data_dir,'/PET_MR-F_batch_all_proc_resol_test_out_20260512.csv')) %>%  
+  rename(suvr.wc=pet_suvr_mni_ctx) %>%
+  mutate(suvr.wcwm = suvr.wc/((pet_suvr_WhlCbl+pet_suvr_SubCortWMero7)/2),
+         reference_roi="WCWM") %>%
+  left_join(.,cl.conv.df, by = c("tracer", "reference_roi", "target_window_start", "target_window_end"), relationship = "many-to-many") %>%
+  mutate(cl = suvr.wcwm*slope + intercept) %>%
+  mutate(resest_version = "release1") %>%
+  rename(resest_1_xy = specfit_x_1,
+         resest_1_z = specfit_z_1,
+         resest_2_xy = specfit_x_2,
+         resest_2_z = specfit_z_2,
+         resest_3_xy = specfit_x_3,
+         resest_3_z = specfit_z_3,
+         applied_1_xy = filt_x_1,
+         applied_2_xy = filt_x_2,
+         applied_1_z = filt_z_1,
+         applied_2_z = filt_z_2
+         ) %>%
+  select(-specfit_y_1,-specfit_y_2,-specfit_y_3,-filt_y_1,-filt_y_2) %>%
+   mutate(resest_1_avg= (resest_1_xy^2 * resest_1_z)^(1/3),
+          resest_2_avg= (resest_2_xy^2 * resest_2_z)^(1/3),
+          resest_3_avg= (resest_3_xy^2 * resest_3_z)^(1/3),
+          applied_total_xy = sqrt(applied_1_xy^2 + ifelse(is.nan(applied_2_xy), 0, applied_2_xy)^2),
+          applied_total_z = sqrt(applied_1_z^2 + ifelse(is.nan(applied_2_z), 0, applied_2_z)^2)
+          ) %>%
+  select(participant_id,pet_age,tracer,num_frames_img,pet_nifti,resest_version,
+         resest_1_xy,resest_1_z,resest_1_avg,applied_1_xy,applied_1_z,
+         resest_2_xy,resest_2_z,resest_2_avg,applied_2_xy,applied_2_z,
+         resest_3_xy,resest_3_z,resest_3_avg,
+         applied_total_xy,applied_total_z,
+         status,cl)
+  
+  
+test.set.release2 <- read.csv(paste0(data_dir,'/PET_MR-F_batch_all_proc_resol_viz_test_out_20260515.csv')) %>%  
+  rename(suvr.wc=pet_suvr_mni_ctx) %>%
+  mutate(suvr.wcwm = suvr.wc/((pet_suvr_WhlCbl+pet_suvr_SubCortWMero7)/2),
+         reference_roi="WCWM") %>%
+  left_join(.,cl.conv.df, by = c("tracer", "reference_roi", "target_window_start", "target_window_end"), relationship = "many-to-many") %>%
+  mutate(cl = suvr.wcwm*slope + intercept) %>%
+  mutate(resest_version = "release2") %>%
+  rename(resest_1_xy = specfit_x_1,
+         resest_1_z = specfit_z_1,
+         resest_2_xy = specfit_x_2,
+         resest_2_z = specfit_z_2,
+         resest_3_xy = specfit_x_3,
+         resest_3_z = specfit_z_3,
+         applied_1_xy = filt_x_1,
+         applied_2_xy = filt_x_2,
+         applied_1_z = filt_z_1,
+         applied_2_z = filt_z_2
+         ) %>%
+  select(-specfit_y_1,-specfit_y_2,-specfit_y_3,-filt_y_1,-filt_y_2) %>%
+   mutate(resest_1_avg= (resest_1_xy^2 * resest_1_z)^(1/3),
+          resest_2_avg= (resest_2_xy^2 * resest_2_z)^(1/3),
+          resest_3_avg= (resest_3_xy^2 * resest_3_z)^(1/3),
+          applied_total_xy = sqrt(applied_1_xy^2 + ifelse(is.nan(applied_2_xy), 0, applied_2_xy)^2),
+          applied_total_z = sqrt(applied_1_z^2 + ifelse(is.nan(applied_2_z), 0, applied_2_z)^2)
+          ) %>%
+  select(participant_id,pet_age,tracer,num_frames_img,pet_nifti,resest_version,
+         resest_1_xy,resest_1_z,resest_1_avg,applied_1_xy,applied_1_z,
+         resest_2_xy,resest_2_z,resest_2_avg,applied_2_xy,applied_2_z,
+         resest_3_xy,resest_3_z,resest_3_avg,
+         applied_total_xy,applied_total_z,
+         status,cl)
+
+#combine
+
+# key columns
+keys <- c("participant_id", "pet_age", "tracer", "pet_nifti")
+
+# Find keys present in all 3 dfs
+common_keys <- test.set.orig %>%
+  select(all_of(keys)) %>%
+  inner_join(test.set.release1 %>% select(all_of(keys)), by = keys) %>%
+  inner_join(test.set.release2 %>% select(all_of(keys)), by = keys) %>%
+  distinct()
+
+# Keep only matching rows
+df1_match <- semi_join(test.set.orig, common_keys, by = keys)
+df2_match <- semi_join(test.set.release1, common_keys, by = keys)
+df3_match <- semi_join(test.set.release2, common_keys, by = keys)
+
+# Row bind
+test.set.combined.df <- bind_rows(df1_match, df2_match, df3_match) %>%
+   mutate(resest_version = factor(resest_version, levels = c("orig","release1","release2"), labels = c("Original","ReleaseV1","ReleaseV2"))) %>%
+  mutate(cl = round(cl,digits =1)) %>%
+   mutate(cohort = ifelse(grepl("ADNI",participant_id), "ADNI",
+                         ifelse(grepl("OAS",participant_id), "OASIS",
+                                ifelse(grepl("WADRC",participant_id), "WISC",
+                                       ifelse(grepl("WRAP",participant_id), "WISC",
+                                              ifelse(grepl("MCSA",participant_id), "MCSA","UNKNOWN"
+                         )))))) %>%
+  mutate(releasev2_fail = pet_nifti=="/data/tritium/ResearchProjects/BetthauserR01-MultiBiomarkerTime/interim/MCSA_05597/05450/pet_pib_11145571.nii") 
+
+test.set.combined.long.df <- test.set.combined.df %>%
+   pivot_longer(cols = resest_1_xy:applied_total_z,names_sep = "_",values_to = "fwhm_mm",names_to = c("type","estorder","plane")) %>%
+   mutate(estorder = factor(estorder, levels = c("1","2","3","total"), labels = c("1st","2nd","3rd","Total"))) 
+
+test.set.combined.wide.df <- test.set.combined.long.df %>%
+  pivot_wider(names_from = resest_version, values_from = c("status","fwhm_mm","cl")) %>%
+  mutate(version12_identical = fwhm_mm_ReleaseV1==fwhm_mm_ReleaseV2) %>%
+  mutate(cl_diff_v1v2 = cl_ReleaseV2-cl_ReleaseV1,
+         cl_diff_v1v2_abs = abs(cl_diff_v1v2),
+         cl_v1v2_not_eq = cl_diff_v1v2_abs>=1,
+         cl_diff_grp = factor(ifelse(cl_diff_v1v2_abs<1,"equivalent",
+                                     ifelse(cl_diff_v1v2_abs<5,"under5", 
+                                            ifelse(cl_diff_v1v2_abs>=5,"over5","missing"))), 
+                              levels = c("equivalent","under5","over5","missing"), 
+                              labels = c("Equivalent","<5 CL", ">5 CL","Missing"))
+                              )
+
+test.set.combined.long.df <- test.set.combined.wide.df %>%
+  select(pet_nifti,cl_diff_v1v2,cl_diff_v1v2_abs,cl_v1v2_not_eq,cl_diff_grp) %>%
+  distinct() %>%
+  left_join(test.set.combined.long.df,.) #%>%
+  #mutate(cl_diff_grp = factor(cl_diff_grp, levels = c("equivalent","under5","over5"), labels = c("Equivalent","<5 CL", ">5 CL")))
+
+```
+
+
+# inspect fail with v2
+
+```{r}
+test.set.combined.wide.df %>%
+  filter(status_ReleaseV2=="fail")
+
+
+
+
+est_order_comp <- test.set.combined.long.df %>%
+  pivot_wider(names_from = estorder, values_from = c("fwhm_mm")) %>%
+  filter(type=="resest") %>%
+  mutate(est2_3_identical = `2nd`==`3rd`)
+
+est_order_comp %>%
+  group_by(resest_version,plane,cohort,est2_3_identical) %>%
+  summarise(n = n())
+
+
+
+discrepant.df <- test.set.combined.wide.df %>% 
+  filter(type=="applied",estorder=="Total",cl_diff_grp!="Equivalent") %>%
+  arrange(desc(cl_diff_v1v2_abs)) %>%
+  select(participant_id,pet_age,tracer,pet_nifti,type,estorder,plane,fwhm_mm_ReleaseV1,fwhm_mm_ReleaseV2,cl_ReleaseV1,cl_ReleaseV2,cl_diff_v1v2_abs,cl_diff_grp) %>%
+  pivot_wider(names_from = plane, values_from = fwhm_mm_ReleaseV1:fwhm_mm_ReleaseV2)
+
+write.csv(discrepant.df, file = paste0(out_dir,"/PETsmoothV1vsV2_difference_5CL.csv"),row.names = F)
+
+```
+
+
+## Check equivalence between Original and Release V1
+
+Scatter plots for CL and 1st resest avg
+
+```{r}
+# centiloids
+p <- test.set.combined.wide.df %>%
+  filter(type=="resest",estorder=="1st",plane=="avg") %>%
+  ggplot(aes(x=cl_Original,y=cl_ReleaseV1)) +
+  geom_point(size=2,aes(col=cohort,shape=tracer)) +
+  scale_color_manual(values = cbbPalette, name  = "Cohort")+
+  #scale_shape_manual(values = c(1,16), name  = "PETsmooth version")+
+  #geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
+  geom_abline(slope=1,intercept = 0, linetype = "dashed") +
+  scale_x_continuous(limits = c(-50,140)) +
+  scale_y_continuous(limits = c(-50,140)) +
+  labs(x = "Original CL", y = "Release V1 CL")+
+  theme_minimal() +
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=10),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5)) 
+p
+png(paste0(out_dir,"/cl_orig_vs_release1.png"), res=300, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+```
+
+Now first resolution estimate
+
+```{r}
+
+# resest
+p <- test.set.combined.wide.df %>%
+  filter(type=="resest",estorder=="1st",plane=="avg") %>%
+  ggplot(aes(x=fwhm_mm_Original,y=fwhm_mm_ReleaseV1)) +
+  geom_point(size=2,aes(col=cohort,shape=tracer)) +
+  scale_color_manual(values = cbbPalette, name  = "Cohort")+
+  #scale_shape_manual(values = c(1,16), name  = "PETsmooth version")+
+  #geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
+  geom_abline(slope=1,intercept = 0, linetype = "dashed") +
+  #scale_x_continuous(limits = c(-50,140)) +
+  #scale_y_continuous(limits = c(-50,140)) +
+  labs(x = "Original FWHM (mm)", y = "Release V1 FWHM (mm)")+
+  theme_minimal() +
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5)) 
+p
+png(paste0(out_dir,"/resest1_avg_orig_vs_release1.png"), res=300, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+```
+## now release v1 against release v2
+
+```{r}
+# centiloids
+p <- test.set.combined.wide.df %>%
+  filter(type=="resest",estorder=="1st",plane=="avg") %>%
+  ggplot(aes(x=cl_ReleaseV1,y=cl_ReleaseV2)) +
+  geom_point(size=2,aes(shape=cohort,col=tracer)) +
+  scale_color_manual(values = cbbPalette[4:8], name  = "Tracer")+
+  #scale_shape_manual(values = c(1,16), name  = "PETsmooth version")+
+  #geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
+  geom_abline(slope=1,intercept = 0, linetype = "dashed") +
+  scale_x_continuous(limits = c(-50,140)) +
+  scale_y_continuous(limits = c(-50,140)) +
+  labs(x = "Release V1 CL", y = "Release V2 CL")+
+  theme_minimal() +
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "right",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5)) 
+p
+png(paste0(out_dir,"/cl_release1_vs_release2.png"), res=300, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+
+```
+
+resest release version 1 vs 2
+
+```{r}
+# resest
+p <- test.set.combined.wide.df %>%
+  filter(type=="resest",plane=="avg",estorder=="1st") %>%
+  ggplot(aes(x=fwhm_mm_ReleaseV1,y=fwhm_mm_ReleaseV2)) +
+  geom_point(size=2,aes(col=cl_diff_grp,shape=cohort)) +
+  scale_color_manual(values = c("grey",cbbPalette), name  = "CL diff")+
+  #scale_shape_manual(values = c(1,16), name  = "PETsmooth version")+
+  #geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
+  geom_abline(slope=1,intercept = 0, linetype = "dashed") +
+  scale_x_continuous(limits = c(2,10)) +
+  scale_y_continuous(limits = c(2,10)) +
+  labs(x = "Release V1 FWHM (mm)", y = "Release V2 FWHM (mm)")+
+  theme_minimal() +
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=10),
+        legend.position = "right",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5)) 
+p
+
+png(paste0(out_dir,"/resest1_avg_release1_vs_release2.png"), res=300, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+```
+
+
+
+
+```{r}
+p <- test.set.combined.long.df %>%
+  #mutate(presummed_img = num_frames_img<2) %>%
+  filter(plane=="avg", type=="resest") %>%
   ggplot(aes(x=estorder,y=fwhm_mm)) +
-  geom_point(alpha=0.25,aes(col=version,shape=version)) +
-  geom_line(aes(group=interaction(participant_id,version)),alpha=0.05) +
-  #geom_boxplot(fill=NA,col=cbbPalette[5],outliers = F) +
-  scale_color_manual(values = c("black","red"), name  = "PETsmooth version")+
-  scale_shape_manual(values = c(1,16), name  = "PETsmooth version")+
+   geom_boxplot(fill=NA,col="black",outliers = F) +
+  geom_line(aes(group=pet_nifti),alpha=0.1) +
+  geom_point(alpha=0.75,aes(col=cl_diff_grp,shape=cl_v1v2_not_eq)) +
+  #scale_color_manual(values = c("black","red"), name  = "Pre-summed image")+
+  scale_color_manual(values = c("grey",cbbPalette), name  = "CL diff")+
+  scale_shape_manual(values = c(1,16), name  = "CL not equivalent")+
   geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
   labs(y = "Resolution estimation FWHM (mm)", x = "Estimation order")+
   theme_minimal() +
@@ -433,63 +734,186 @@ p <- test.set.v2 %>%
         panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
         strip.text = element_text(size=16,hjust=0.5),
         plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm")) +
-  facet_wrap(reason~cohort,ncol=4)
+  facet_wrap(resest_version~cohort)
 p
-png(paste0(out_dir,"/resolutoion_estimates_estorder_version.png"), res=600, units = "in",width=10, height=10)
+png(paste0(out_dir,"/resol_estimates_estorder_version_comparison.png"), res=300, units = "in",width=15, height=15)
 p
 dev.off()
 ```
 
 
-
-
 ```{r}
-
-library(ggside)
-plot.df <- test.set.v2 %>%
-  pivot_wider(id_cols = c(file_name,cohort,tracer,reason,estorder,plane), names_from = version, values_from = fwhm_mm) %>%
-  mutate(v1=round(v1,digits=2),
-         v2=round(v2,digits=2),
-         version_identical = v1==v2)
-
-plot.df <- plot.df %>%
-  filter(!is.na(v2),!is.na(v1))
-
-p <- plot.df %>%
-  ggplot(aes(x = v1, y = v2)) +
-  geom_point(alpha = 1, aes(col = version_identical)) +
-  geom_abline(slope = 1, intercept = 0, col = "grey", linetype = "dashed") +
-  geom_hline(yintercept = 7, col = "red", linetype = "dashed") +
-  geom_vline(xintercept = 7, col = "red", linetype = "dashed") +
-  geom_xsidedensity(aes(y = after_stat(density)), alpha = 0.5) +
-  geom_ysidedensity(aes(x = after_stat(density)), alpha = 0.5) +
-  scale_x_continuous(limits = c(3, 18), breaks = seq(4, 18, 2)) +
-  scale_y_continuous(limits = c(3, 18), breaks = seq(4, 18, 2)) +
-  labs(y = "PETsmooth v2", x = "PETsmooth v1", title = "2nd Estimate") +
+p <- test.set.combined.long.df %>%
+  #mutate(presummed_img = num_frames_img<2) %>%
+  filter(plane=="avg", type=="resest", resest_version!="Original") %>%
+  ggplot(aes(x=estorder,y=fwhm_mm)) +
+   geom_boxplot(fill=NA,col="black",outliers = F) +
+  geom_line(aes(group=pet_nifti),alpha=0.1) +
+  geom_point(alpha=0.5,aes(col=cl_diff_grp)) +
+  #scale_color_manual(values = c("black","red"), name  = "Pre-summed image")+
+  scale_color_manual(values = c("grey",cbbPalette), name  = "CL diff")+
+  scale_shape_manual(values = c(1,16,17), name  = "CL not equivalent")+
+  geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
+  labs(y = "Resolution estimation FWHM (mm)", x = "Estimation order")+
   theme_minimal() +
-  theme(
-    axis.text.y = element_text(size=12),
-    axis.text.x = element_text(size=12),
-    axis.title.y = element_text(size=14),
-    axis.title.x = element_text(size=14),
-    plot.title = element_text(size=16,hjust=0.5,face = "bold"),
-    panel.grid.minor = element_blank(),
-    legend.text = element_text(size=12),
-    legend.position = "bottom",
-    legend.background = element_rect(fill=NA,colour="grey"),
-    panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
-    strip.text = element_text(size=16,hjust=0.5),
-    plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"),
-    ggside.axis.text = element_blank(),
-    ggside.panel.scale = 0.15  # controls size of marginal panels
-  ) +
-  facet_wrap(reason~cohort,ncol=4)
-
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5),
+        plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm")) +
+  facet_wrap(resest_version~cohort, ncol=4)
 p
-
-png(paste0(out_dir,"/resolutoion_estimates_estorder_version.png"), res=600, units = "in",width=10, height=10)
+png(paste0(out_dir,"/resol_estimates_estorder_version_comparison_noorig.png"), res=300, units = "in",width=15, height=10)
 p
 dev.off()
+```
 
+Now full matched resolutions
+
+```{r}
+full_v2.df <- read.csv(paste0(data_dir,'/PET_MR-F_batch_preproc_WISC_WASHU_ADNI_out_20260623.csv')) %>%
+  select(-processing_time) %>%
+  left_join(., 
+            read.csv(paste0(data_dir,'/PET_MR-F_batch_no_preproc_WISC_WASHU_ADNI_out_20260623_regional_suvr.csv'))) %>%  
+  rename(suvr.wc=pet_suvr_mni_ctx) %>%
+  mutate(suvr.wcwm = suvr.wc/((pet_suvr_WhlCbl+pet_suvr_SubCortWMero7)/2),
+         reference_roi="WCWM") %>%
+  left_join(.,cl.conv.df, by = c("tracer", "reference_roi", "target_window_start", "target_window_end"), relationship = "many-to-many") %>%
+  mutate(cl = suvr.wcwm*slope + intercept) %>%
+  mutate(resest_version = "release2") %>%
+  rename(resest_1_xy = specfit_x_1,
+         resest_1_z = specfit_z_1,
+         resest_2_xy = specfit_x_2,
+         resest_2_z = specfit_z_2,
+         resest_3_xy = specfit_x_3,
+         resest_3_z = specfit_z_3,
+         applied_1_xy = filt_x_1,
+         applied_2_xy = filt_x_2,
+         applied_1_z = filt_z_1,
+         applied_2_z = filt_z_2
+         ) %>%
+  select(-specfit_y_1,-specfit_y_2,-specfit_y_3,-filt_y_1,-filt_y_2) %>%
+   mutate(resest_1_avg= (resest_1_xy^2 * resest_1_z)^(1/3),
+          resest_2_avg= (resest_2_xy^2 * resest_2_z)^(1/3),
+          resest_3_avg= (resest_3_xy^2 * resest_3_z)^(1/3),
+          applied_total_xy = sqrt(applied_1_xy^2 + ifelse(is.nan(applied_2_xy), 0, applied_2_xy)^2),
+          applied_total_z = sqrt(applied_1_z^2 + ifelse(is.nan(applied_2_z), 0, applied_2_z)^2)
+          ) %>%
+  select(participant_id,pet_age,tracer,resest_version,
+         resest_1_xy,resest_1_z,resest_1_avg,applied_1_xy,applied_1_z,
+         resest_2_xy,resest_2_z,resest_2_avg,applied_2_xy,applied_2_z,
+         resest_3_xy,resest_3_z,resest_3_avg,
+         applied_total_xy,applied_total_z,
+         status,cl)
+
+full_v2.df <- read.csv(paste0(data_dir,'/PET_MR-F_batch_all_proc_MCSA_out_20260622_regional_suvr.csv')) %>%  
+  rename(suvr.wc=pet_suvr_mni_ctx) %>%
+  mutate(suvr.wcwm = suvr.wc/((pet_suvr_WhlCbl+pet_suvr_SubCortWMero7)/2),
+         reference_roi="WCWM") %>%
+  left_join(.,cl.conv.df, by = c("tracer", "reference_roi", "target_window_start", "target_window_end"), relationship = "many-to-many") %>%
+  mutate(cl = suvr.wcwm*slope + intercept) %>%
+  mutate(resest_version = "release2") %>%
+  rename(resest_1_xy = specfit_x_1,
+         resest_1_z = specfit_z_1,
+         resest_2_xy = specfit_x_2,
+         resest_2_z = specfit_z_2,
+         resest_3_xy = specfit_x_3,
+         resest_3_z = specfit_z_3,
+         applied_1_xy = filt_x_1,
+         applied_2_xy = filt_x_2,
+         applied_1_z = filt_z_1,
+         applied_2_z = filt_z_2
+         ) %>%
+  select(-specfit_y_1,-specfit_y_2,-specfit_y_3,-filt_y_1,-filt_y_2) %>%
+   mutate(resest_1_avg= (resest_1_xy^2 * resest_1_z)^(1/3),
+          resest_2_avg= (resest_2_xy^2 * resest_2_z)^(1/3),
+          resest_3_avg= (resest_3_xy^2 * resest_3_z)^(1/3),
+          applied_total_xy = sqrt(applied_1_xy^2 + ifelse(is.nan(applied_2_xy), 0, applied_2_xy)^2),
+          applied_total_z = sqrt(applied_1_z^2 + ifelse(is.nan(applied_2_z), 0, applied_2_z)^2)
+          ) %>%
+  select(participant_id,pet_age,tracer,resest_version,
+         resest_1_xy,resest_1_z,resest_1_avg,applied_1_xy,applied_1_z,
+         resest_2_xy,resest_2_z,resest_2_avg,applied_2_xy,applied_2_z,
+         resest_3_xy,resest_3_z,resest_3_avg,
+         applied_total_xy,applied_total_z,
+         status,cl) %>%
+  rbind(full_v2.df,.) %>%
+  mutate(cohort = ifelse(grepl("ADNI",participant_id), "ADNI",
+                         ifelse(grepl("OAS",participant_id), "OASIS",
+                                ifelse(grepl("WADRC",participant_id), "WISC",
+                                       ifelse(grepl("WRAP",participant_id), "WISC",
+                                              ifelse(grepl("MCSA",participant_id), "MCSA","UNKNOWN"
+                                              ))))))
+
+
+test.set.orig <- read.csv(paste0(data_dir,'/archive/MR-free_suvr_cl_combined_full_adjustment.csv')) %>% #mcsa included
+  filter(proc=="WCWM") %>%
+  select(-resest_3_xy,-resest_3_z) %>%
+  rename(resest_3_xy=resest_4_xy,resest_3_z=resest_4_z) %>%
+   mutate(resest_1_avg= (resest_1_xy^2 * resest_1_z)^(1/3),
+          resest_2_avg= (resest_2_xy^2 * resest_2_z)^(1/3),
+          resest_3_avg= (resest_3_xy^2 * resest_3_z)^(1/3),
+          applied_total_xy = sqrt(applied_1_xy^2 + ifelse(is.nan(applied_2_xy), 0, applied_2_xy)^2),
+          applied_total_z = sqrt(applied_1_z^2 + ifelse(is.nan(applied_2_z), 0, applied_2_z)^2)
+          ) %>%
+  mutate(resest_version="orig") %>%
+  select(participant_id,pet_age,tracer,resest_version,
+         resest_1_xy,resest_1_z,resest_1_avg,applied_1_xy,applied_1_z,
+         resest_2_xy,resest_2_z,resest_2_avg,applied_2_xy,applied_2_z,
+         resest_3_xy,resest_3_z,resest_3_avg,
+         applied_total_xy,applied_total_z,
+         status,cl) %>%
+  mutate(cohort = ifelse(grepl("ADNI",participant_id), "ADNI",
+                         ifelse(grepl("OAS",participant_id), "OASIS",
+                                ifelse(grepl("WADRC",participant_id), "WISC",
+                                       ifelse(grepl("WRAP",participant_id), "WISC",
+                                              ifelse(grepl("MCSA",participant_id), "MCSA","UNKNOWN"
+                                              ))))))
+
+full_test_combined.df <- rbind(full_v2.df,test.set.orig) %>%
+  filter(tracer=="PiB" | tracer=="FBP" | tracer=="NAV4694" | tracer=="FBB" | tracer=="FMM")
+
+full_test_combined_wide.df <-full_test_combined.df %>%
+  pivot_wider(names_from = resest_version, values_from = resest_1_xy:cl)
+
+
+```
+
+```{r}
+p <- full_test_combined_wide.df %>%
+  #filter(type=="resest",plane=="avg",estorder=="1st") %>%
+  ggplot(aes(x=cl_orig,y=cl_release2)) +
+  geom_point(size=2,aes(col=cohort)) +
+  scale_color_manual(values = cbbPalette, name  = "Cohort")+
+  #scale_shape_manual(values = c(1,16), name  = "PETsmooth version")+
+  #geom_hline(yintercept = 7,col="grey",linetype = "dashed") +
+  geom_abline(slope=1,intercept = 0, linetype = "dashed") +
+  scale_x_continuous(limits = c(-75,300)) +
+  scale_y_continuous(limits = c(-75,300)) +
+  labs(x = "Release V1 (CL)", y = "Release V2 (CL)")+
+  theme_minimal() +
+  theme(axis.text.y = element_text(size=14),
+        axis.text.x = element_text(size=14),
+        axis.title.y = element_text(size=14),
+        axis.title.x = element_text(size=14),
+        plot.title = element_text(size=16,hjust=0.5,face = "bold"),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=10),
+        legend.position = "right",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=16,hjust=0.5)) 
+p
+
+png(paste0(out_dir,"/resest1_avg_release1_vs_release2_fullset.png"), res=300, units = "in",width=6.5, height=5)
+p
+dev.off()
 ```
 

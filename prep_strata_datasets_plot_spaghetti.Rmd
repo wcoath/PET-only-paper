@@ -1,0 +1,405 @@
+---
+title: "Prep strata datasets"
+author: "William Coath"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# Set up
+
+```{r paths}
+root_dir = "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper"
+data_dir = paste0(root_dir,"/data")
+out_dir = paste0(root_dir,"/output")
+  
+knitr::opts_knit$set(root.dir = data_dir)
+#colour pallete
+cbbPalette <- c("#E69F00", "#56B4E9", "#009E73","#CC79A7","#D55E00","#999999", "#0072B2","darkgreen","coral1","#000000")
+
+COHORT_COLS <- c(ADNI   = "#0072B2",
+                 OASIS  = "#D55E00",
+                 WISC   = "#009E73")
+
+```
+
+### Load in packages
+
+
+```{r packages}
+library(tidyverse)
+library(ggpubr)
+library(gtsummary)
+library(ggpmisc)
+```
+
+
+## Load data studycomp
+
+```{r}
+df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_studycomparison.csv')) %>%
+  mutate(proc = factor(ifelse(proc=='SITE','Study.spec',
+                        ifelse(proc=='WC','T.WC',
+                              ifelse(proc=='WCWM','T.WCWM',"UNKNOWN"
+                       ))), levels = c("Study.spec","T.WC","T.WCWM"), labels = c("Study-specific","TEMPOS-WC","TEMPOS-COMP"))) 
+
+
+demog.df <- read.csv(paste0(data_dir,'/demographics_20260501.csv')) %>%
+  mutate(cohort = ifelse(study=="WASHU","OASIS",
+                         ifelse(study=="ADNI","ADNI","WISC"
+                         ))) %>%
+  select(participant_id,sex,apoe_geno,race,education) %>%
+  mutate(apoe4_status = ifelse(apoe_geno=="","missing",
+                               ifelse(grepl("e4",apoe_geno),"carrier","noncarrier")))
+
+df <- left_join(df,demog.df) %>%
+  group_by(participant_id,proc) %>%
+  mutate(mean_pet_age = mean(pet_age)) %>%
+  ungroup()
+
+
+# clean up multi-tracer trajectories 
+# Collapse to one row per timepoint (participant_id × pet_age), since the three
+# `proc` rows of a timepoint all share the same tracer.
+timepoints <- df %>%
+  distinct(participant_id, pet_age, tracer)
+
+# Global number of TIMEPOINTS per tracer (whole dataset, before any dropping)
+global_counts <- timepoints %>%
+  count(tracer, name = "global_n")
+
+# Per participant: count TIMEPOINTS per tracer, pick the ONE tracer to keep
+keepers <- timepoints %>%
+  count(participant_id, tracer, name = "within_n") %>%
+  left_join(global_counts, by = "tracer") %>%
+  group_by(participant_id) %>%
+  # candidate pool: tracers with >1 timepoint if any exist, else all of them
+  filter((within_n >= 2) | !any(within_n >= 2)) %>%
+  # keep the globally-rarest tracer in the pool; ties broken by tracer name
+  arrange(global_n, tracer, .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  transmute(participant_id, keep_tracer = tracer)
+
+# Flag every row (all three proc levels) of each timepoint
+df <- df %>%
+  left_join(keepers, by = "participant_id") %>%
+  mutate(drop_flag = as.integer(tracer != keep_tracer)) %>%
+  select(-keep_tracer)
+
+
+# next
+
+mean.pet.age <- df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  group_by(participant_id) %>%
+  filter(pet_age==min(pet_age)) %>%
+  ungroup() %>%
+  select(participant_id,mean_pet_age)
+
+q1 <- quantile(mean.pet.age$mean_pet_age,0.25)
+q2 <- quantile(mean.pet.age$mean_pet_age,0.5)
+q3 <- quantile(mean.pet.age$mean_pet_age,0.75)
+q1
+q2
+q3
+
+unique(df$tracer)
+df <- df %>%
+  mutate(pet_age_quartile = ifelse(mean_pet_age<q1,"Q1",
+                            ifelse(mean_pet_age<q2,"Q2",
+                                   ifelse(mean_pet_age<q3,"Q3","Q4"
+                            )))) %>%
+   mutate(pet_age_medsplit = ifelse(mean_pet_age<q2,"younger",
+                            ifelse("older"
+                            ))) %>%
+  mutate(education_grp = ifelse(education<=12,"low",
+                            ifelse(education<16,"mid",
+                                   ifelse(education>=16,"high","missing"
+                            ))))  %>%
+  mutate(education_grp2 = ifelse(education<16,"lower",
+                                   ifelse(education>=16,"higher","missing"
+                            ))) 
+
+
+write.csv(df,paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_studycomparison_demog.csv'),row.names = F)
+
+
+df %>%
+  filter(drop_flag == 0) %>%
+  summarise(k = n_distinct(tracer), .by = participant_id) %>%
+  filter(k > 1)
+
+```
+
+
+Table
+
+```{r}
+
+
+# One row per timepoint, carrying its drop_flag (constant across the 3 proc rows)
+timepoints <- df %>%
+  distinct(participant_id, pet_age, tracer, drop_flag)
+
+# 1) Per tracer: timepoints, participants, and how many of those are dropped
+tracer_summary <- timepoints %>%
+  group_by(tracer) %>%
+  summarise(
+    n_timepoints   = n(),
+    n_participants = n_distinct(participant_id),
+    n_dropped_tp   = sum(drop_flag == 1),
+    n_kept_tp      = sum(drop_flag == 0),
+    .groups = "drop"
+  )
+
+# 2) Per participant-level tracer combo (sorted set of tracers a participant has).
+#    Combos containing "+" are the mixed participants.
+combo_summary <- timepoints %>%
+  group_by(participant_id) %>%
+  summarise(
+    combo        = paste(sort(unique(tracer)), collapse = "+"),
+    n_timepoints = n(),
+    .groups = "drop"
+  ) %>%
+  group_by(combo) %>%
+  summarise(
+    n_participants = n(),
+    n_timepoints   = sum(n_timepoints),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_participants))
+
+# 3) Dropped per proc (row level — each timepoint contributes one row per proc)
+proc_dropped <- df %>%
+  group_by(proc) %>%
+  summarise(
+    n_rows         = n(),
+    n_dropped_rows = sum(drop_flag == 1),
+    n_kept_rows    = sum(drop_flag == 0),
+    .groups = "drop"
+  )
+
+tracer_summary
+combo_summary
+proc_dropped
+```
+
+
+
+## Load data full
+
+```{r}
+df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_nomcsa.csv')) %>%
+  mutate(proc = factor(ifelse(proc=='SITE','Study.spec',
+                        ifelse(proc=='WC','T.WC',
+                              ifelse(proc=='WCWM','T.WCWM',"UNKNOWN"
+                       ))), levels = c("Study.spec","T.WC","T.WCWM"), labels = c("Study-specific","TEMPOS-WC","TEMPOS-COMP"))) %>%
+  filter(!(participant_id=="WRAP0855" & pet_age==73.0))
+
+
+demog.df <- read.csv(paste0(data_dir,'/demographics_20260501.csv')) %>%
+  mutate(cohort = ifelse(study=="WASHU","OASIS",
+                         ifelse(study=="ADNI","ADNI","WISC"
+                         ))) %>%
+  select(participant_id,sex,apoe_geno,race,education) %>%
+  mutate(apoe4_status = ifelse(apoe_geno=="","missing",
+                               ifelse(grepl("e4",apoe_geno),"carrier","noncarrier")))
+
+df <- left_join(df,demog.df) %>%
+  group_by(participant_id,proc) %>%
+  mutate(mean_pet_age = mean(pet_age)) %>%
+  ungroup()
+
+
+# clean up multi-tracer trajectories 
+# Collapse to one row per timepoint (participant_id × pet_age), since the three
+# `proc` rows of a timepoint all share the same tracer.
+timepoints <- df %>%
+  distinct(participant_id, pet_age, tracer)
+
+# Global number of TIMEPOINTS per tracer (whole dataset, before any dropping)
+global_counts <- timepoints %>%
+  count(tracer, name = "global_n")
+
+# Per participant: count TIMEPOINTS per tracer, pick the ONE tracer to keep
+keepers <- timepoints %>%
+  count(participant_id, tracer, name = "within_n") %>%
+  left_join(global_counts, by = "tracer") %>%
+  group_by(participant_id) %>%
+  # candidate pool: tracers with >1 timepoint if any exist, else all of them
+  filter((within_n >= 2) | !any(within_n >= 2)) %>%
+  # keep the globally-rarest tracer in the pool; ties broken by tracer name
+  arrange(global_n, tracer, .by_group = TRUE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  transmute(participant_id, keep_tracer = tracer)
+
+# Flag every row (all three proc levels) of each timepoint
+df <- df %>%
+  left_join(keepers, by = "participant_id") %>%
+  mutate(drop_flag = as.integer(tracer != keep_tracer)) %>%
+  select(-keep_tracer)
+
+
+# next
+
+mean.pet.age <- df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  group_by(participant_id) %>%
+  filter(pet_age==min(pet_age)) %>%
+  ungroup() %>%
+  select(participant_id,mean_pet_age)
+
+q1 <- quantile(mean.pet.age$mean_pet_age,0.25)
+q2 <- quantile(mean.pet.age$mean_pet_age,0.5)
+q3 <- quantile(mean.pet.age$mean_pet_age,0.75)
+q1
+q2
+q3
+
+unique(df$tracer)
+df <- df %>%
+  mutate(pet_age_quartile = ifelse(mean_pet_age<q1,"Q1",
+                            ifelse(mean_pet_age<q2,"Q2",
+                                   ifelse(mean_pet_age<q3,"Q3","Q4"
+                            )))) %>%
+   mutate(pet_age_medsplit = ifelse(mean_pet_age<q2,"younger",
+                            ifelse("older"
+                            ))) %>%
+  mutate(education_grp = ifelse(education<=12,"low",
+                            ifelse(education<16,"mid",
+                                   ifelse(education>=16,"high","missing"
+                            ))))  %>%
+  mutate(education_grp2 = ifelse(education<16,"lower",
+                                   ifelse(education>=16,"higher","missing"
+                            ))) 
+
+
+write.csv(df,paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_finalfull_demog.csv'),row.names = F)
+
+
+df %>%
+  filter(drop_flag == 0) %>%
+  summarise(k = n_distinct(tracer), .by = participant_id) %>%
+  filter(k > 1)
+
+```
+
+
+
+Table
+
+```{r}
+
+
+# One row per timepoint, carrying its drop_flag (constant across the 3 proc rows)
+timepoints <- df %>%
+  distinct(participant_id, pet_age, tracer, drop_flag)
+
+# 1) Per tracer: timepoints, participants, and how many of those are dropped
+tracer_summary <- timepoints %>%
+  group_by(tracer) %>%
+  summarise(
+    n_timepoints   = n(),
+    n_participants = n_distinct(participant_id),
+    n_dropped_tp   = sum(drop_flag == 1),
+    n_kept_tp      = sum(drop_flag == 0),
+    .groups = "drop"
+  )
+
+# 2) Per participant-level tracer combo (sorted set of tracers a participant has).
+#    Combos containing "+" are the mixed participants.
+combo_summary <- timepoints %>%
+  group_by(participant_id) %>%
+  summarise(
+    combo        = paste(sort(unique(tracer)), collapse = "+"),
+    n_timepoints = n(),
+    .groups = "drop"
+  ) %>%
+  group_by(combo) %>%
+  summarise(
+    n_participants = n(),
+    n_timepoints   = sum(n_timepoints),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_participants))
+
+# 3) Dropped per proc (row level — each timepoint contributes one row per proc)
+proc_dropped <- df %>%
+  group_by(proc) %>%
+  summarise(
+    n_rows         = n(),
+    n_dropped_rows = sum(drop_flag == 1),
+    n_kept_rows    = sum(drop_flag == 0),
+    .groups = "drop"
+  )
+
+tracer_summary
+combo_summary
+proc_dropped
+```
+
+```{r}
+# df <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_nomcsa.csv')) %>%
+#   mutate(proc = factor(ifelse(proc=='SITE','Study.spec',
+#                         ifelse(proc=='WC','T.WC',
+#                               ifelse(proc=='WCWM','T.WCWM',"UNKNOWN"
+#                        ))), levels = c("T.WC","T.WCWM"), labels = c("TEMPOS-WC","TEMPOS-COMP")))
+# 
+# 
+# demog.df <- read.csv(paste0(data_dir,'/demographics_20260501.csv')) %>%
+#   mutate(cohort = ifelse(study=="WASHU","OASIS",
+#                          ifelse(study=="ADNI","ADNI","WISC"
+#                          ))) %>%
+#   select(participant_id,sex,apoe_geno,race,education) %>%
+#   mutate(apoe4_status = ifelse(apoe_geno=="","missing",
+#                                ifelse(grepl("e4",apoe_geno),"carrier","noncarrier")))
+# 
+# df <- left_join(df,demog.df) %>%
+#   group_by(participant_id,proc) %>%
+#   mutate(mean_pet_age = mean(pet_age)) %>%
+#   ungroup()
+# 
+# mean.pet.age <- df %>%
+#   filter(proc=="TEMPOS-COMP") %>%
+#   group_by(participant_id) %>%
+#   filter(pet_age==min(pet_age)) %>%
+#   ungroup() %>%
+#   select(participant_id,mean_pet_age)
+# 
+# q1 <- quantile(mean.pet.age$mean_pet_age,0.25)
+# q2 <- quantile(mean.pet.age$mean_pet_age,0.5)
+# q3 <- quantile(mean.pet.age$mean_pet_age,0.75)
+# q1
+# q2
+# q3
+# 
+# df <- df %>%
+#   mutate(pet_age_quartile = ifelse(mean_pet_age<q1,"Q1",
+#                             ifelse(mean_pet_age<q2,"Q2",
+#                                    ifelse(mean_pet_age<q3,"Q3","Q4"
+#                             ))))  %>%
+#    mutate(pet_age_medsplit = ifelse(mean_pet_age<q2,"younger",
+#                             ifelse("older"
+#                             ))) %>%
+#   mutate(education_grp = ifelse(education<=12,"low",
+#                             ifelse(education<16,"mid",
+#                                    ifelse(education>=16,"high","missing"
+#                             ))))  %>%
+#   mutate(education_grp2 = ifelse(education<16,"lower",
+#                                    ifelse(education>=16,"higher","missing"
+#                             )))
+# 
+# 
+# write.csv(df,paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_nomcsa_demog.csv'),row.names = F)
+
+```
+

@@ -40,7 +40,8 @@ library(officer)
 df.full <- read.csv(paste0(data_dir,'/MR-free_suvr_cl_combined_full_adjustment_nomcsa.csv')) %>%
   select(participant_id,cohort,pet_age,tracer,n_obs,proc,cl) %>%
   pivot_wider(id_cols = participant_id:n_obs, names_from = proc, values_from = cl) %>%
-  mutate(amy_pos = WC>=20 & WCWM>=20)
+  mutate(amy_pos = WC>=20 & WCWM>=20) %>%
+  filter(!(participant_id=="WRAP0855" & pet_age==73.0))
 
 colnames(df.full)
 

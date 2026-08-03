@@ -432,8 +432,7 @@ make_scatter <- function(m1, m2, df = paired.df) {
     ) %>%
     filter(!is.na(x_cl) & !is.na(y_cl)) %>%
     mutate(
-      cohort_tracer = paste(cohort, tracer, sep = " / "),
-      agree_at_20   = (x_cl >= 20) == (y_cl >= 20)
+      cohort_tracer = paste(cohort, tracer, sep = " / ")
     )
 
   # Order facets by cohort then tracer
@@ -443,16 +442,28 @@ make_scatter <- function(m1, m2, df = paired.df) {
     pull(cohort_tracer)
   sub <- sub %>% mutate(cohort_tracer = factor(cohort_tracer, levels = ct_levels))
 
+  # per-panel regression equation + R-squared
+  fit_stats <- sub %>%
+    group_by(cohort_tracer) %>%
+    group_modify(~ {
+      f <- lm(y_cl ~ x_cl, data = .x)
+      tibble(b0 = unname(coef(f)[1]), b1 = unname(coef(f)[2]), r2 = summary(f)$r.squared)
+    }) %>%
+    ungroup() %>%
+    mutate(
+      op    = ifelse(b1 >= 0, "+", "-"),
+      label = sprintf("y = %.1f %s %.1fx\nR\u00b2 = %.2f", b0, op, abs(b1), r2)
+    )
+
   ggplot(sub, aes(x = x_cl, y = y_cl)) +
     geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
     geom_hline(yintercept = 20, linetype = "dashed", color = "grey50") +
     geom_vline(xintercept = 20, linetype = "dashed", color = "grey50") +
-    geom_point(aes(color = agree_at_20), alpha = 0.5, size = 1.2) +
-    geom_smooth(method = "lm", color = "black", size = 0.6) +
-    scale_color_manual(values = c(`TRUE` = cbbPalette[3], `FALSE` = cbbPalette[4]),
-                       name = "Agree at 20 CL",
-                       labels = c(`TRUE` = "Yes", `FALSE` = "No")) +
-    coord_equal() +
+    geom_point(alpha = 0.5, size = 1.2) +
+    geom_smooth(method = "lm", se = TRUE, color = "red", linewidth = 0.6) +
+    geom_text(data = fit_stats, aes(x = -Inf, y = Inf, label = label),
+              hjust = -0.05, vjust = 1.1, size = 3, inherit.aes = FALSE) +
+    coord_cartesian() +
     labs(x = paste(m1, "CL"),
          y = paste(m2, "CL")) +
     facet_wrap(~ cohort_tracer, ncol = 1) +
@@ -463,8 +474,8 @@ make_scatter <- function(m1, m2, df = paired.df) {
     #       strip.text    = element_text(size = 10, face = "bold"),
     #       panel.spacing = unit(0.4, "lines"))
     theme_bw() +
-  theme(axis.text = element_text(size=14),
-        axis.title = element_text(size=15),
+  theme(axis.text = element_text(size=12),
+        axis.title = element_text(size=12),
         plot.title = element_text(size=16,hjust=0.5,face = "bold"),
         panel.grid.minor = element_blank(),
         legend.text = element_text(size=12),
@@ -472,7 +483,7 @@ make_scatter <- function(m1, m2, df = paired.df) {
         legend.background = element_rect(fill=NA,colour="grey"),
         panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
         strip.text = element_text(size=16,hjust=0.5,face="bold"),
-        plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"))
+        plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
 
 }
 
@@ -485,13 +496,11 @@ all_vals <- paired.df %>%
   unlist(use.names = FALSE)
 ax_lo <- min(all_vals, na.rm = TRUE)
 ax_hi <- max(all_vals, na.rm = TRUE)
-plots <- map(plots, ~ .x + coord_equal(xlim = c(ax_lo, ax_hi),
+plots <- map(plots, ~ .x + coord_cartesian(xlim = c(ax_lo, ax_hi),
                                        ylim = c(ax_lo, ax_hi)))
 
 ## --- Combine ---
-p_scatter <- wrap_plots(plots, nrow = 1) +
-  plot_layout(guides = "collect") &
-  theme(legend.position = "bottom")
+p_scatter <- wrap_plots(plots, nrow = 1)
 p_scatter
 
 ## --- Save: width scales with number of comparisons, height with number of combos ---
@@ -504,6 +513,7 @@ print(p_scatter)
 dev.off()
 
 ```
+
 ### By cohort only
 ```{r}
 
@@ -518,8 +528,7 @@ make_scatter <- function(m1, m2, df = paired.df) {
     ) %>%
     filter(!is.na(x_cl) & !is.na(y_cl)) %>%
     mutate(
-      cohort_tracer = cohort,
-      agree_at_20   = (x_cl >= 20) == (y_cl >= 20)
+      cohort_tracer = cohort
     )
 
   # Order facets by cohort
@@ -529,22 +538,34 @@ make_scatter <- function(m1, m2, df = paired.df) {
     pull(cohort_tracer)
   sub <- sub %>% mutate(cohort_tracer = factor(cohort_tracer, levels = ct_levels))
 
+  # per-panel regression equation + R-squared
+  fit_stats <- sub %>%
+    group_by(cohort_tracer) %>%
+    group_modify(~ {
+      f <- lm(y_cl ~ x_cl, data = .x)
+      tibble(b0 = unname(coef(f)[1]), b1 = unname(coef(f)[2]), r2 = summary(f)$r.squared)
+    }) %>%
+    ungroup() %>%
+    mutate(
+      op    = ifelse(b1 >= 0, "+", "-"),
+      label = sprintf("y = %.1f %s %.1fx\nR\u00b2 = %.2f", b0, op, abs(b1), r2)
+    )
+
   ggplot(sub, aes(x = x_cl, y = y_cl)) +
     geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
     geom_hline(yintercept = 20, linetype = "dashed", color = "grey50") +
     geom_vline(xintercept = 20, linetype = "dashed", color = "grey50") +
-    geom_point(aes(color = agree_at_20), alpha = 0.5, size = 1.2) +
-    geom_smooth(method = "lm", color = "black", size = 0.6) +
-    scale_color_manual(values = c(`TRUE` = cbbPalette[3], `FALSE` = cbbPalette[4]),
-                       name = "Agree at 20 CL",
-                       labels = c(`TRUE` = "Yes", `FALSE` = "No")) +
+    geom_point(alpha = 0.5, size = 1.2) +
+    geom_smooth(method = "lm", se = TRUE, color = "red", linewidth = 0.6) +
+    geom_text(data = fit_stats, aes(x = -Inf, y = Inf, label = label),
+              hjust = -0.05, vjust = 1.1, size = 3, inherit.aes = FALSE) +
     #coord_equal() +
     labs(x = paste(m1, "CL"),
          y = paste(m2, "CL")) +
     facet_wrap(~ cohort_tracer, ncol = 1) +
     theme_bw() +
-  theme(axis.text = element_text(size=14),
-        axis.title = element_text(size=15),
+  theme(axis.text = element_text(size=12),
+        axis.title = element_text(size=12),
         plot.title = element_text(size=16,hjust=0.5,face = "bold"),
         panel.grid.minor = element_blank(),
         legend.text = element_text(size=12),
@@ -552,7 +573,7 @@ make_scatter <- function(m1, m2, df = paired.df) {
         legend.background = element_rect(fill=NA,colour="grey"),
         panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
         strip.text = element_text(size=16,hjust=0.5,face="bold"),
-        plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"))
+        plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
 
 }
 
@@ -569,9 +590,7 @@ plots <- map(plots, ~ .x + coord_cartesian(xlim = c(ax_lo, ax_hi),
                                            ylim = c(ax_lo, ax_hi)))
 
 ## --- Combine ---
-p_scatter <- wrap_plots(plots, nrow = 1) +
-  plot_layout(guides = "collect") &
-  theme(legend.position = "bottom")
+p_scatter <- wrap_plots(plots, nrow = 1)
 p_scatter
 
 ## --- Save: width scales with number of comparisons, height with number of combos ---
@@ -625,7 +644,7 @@ make_bland_altman <- function(m1, m2, df = paired.df) {
       .groups = "drop"
     ) %>%
     mutate(
-      label = sprintf("bias = %.2f\nLoA: %.2f, %.2f\nn = %d",
+      label = sprintf("bias = %.1f\nLoA: %.1f, %.1f\nn = %d",
                       bias, loa_lo, loa_hi, n)
     )
 
@@ -645,16 +664,16 @@ make_bland_altman <- function(m1, m2, df = paired.df) {
          y = paste0("Difference in CL (", m1, " - ", m2, ")")) +
     facet_wrap(~ cohort_tracer, ncol = 1) +
     theme_bw() +
-    theme(axis.text = element_text(size = 14),
+    theme(axis.text = element_text(size = 12),
           axis.title = element_text(size = 12),
-          plot.title = element_text(size = 16, hjust = 0.5, face = "bold"),
+          plot.title = element_text(size = 14, hjust = 0.5, face = "bold"),
           panel.grid.minor = element_blank(),
           legend.text = element_text(size = 12),
           legend.position = "bottom",
           legend.background = element_rect(fill = NA, colour = "grey"),
           panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
           strip.text = element_text(size = 16, hjust = 0.5, face = "bold"),
-          plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"))
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
 }
 
 ## --- Build one subplot per comparison ---
@@ -726,7 +745,7 @@ make_bland_altman <- function(m1, m2, df = paired.df) {
       .groups = "drop"
     ) %>%
     mutate(
-      label = sprintf("bias = %.2f\nLoA: %.2f, %.2f\nn = %d",
+      label = sprintf("bias = %.1f\nLoA: %.1f, %.1f\nn = %d",
                       bias, loa_lo, loa_hi, n)
     )
 
@@ -746,16 +765,16 @@ make_bland_altman <- function(m1, m2, df = paired.df) {
          y = paste0("Difference in CL (", m1, " - ", m2, ")")) +
     facet_wrap(~ cohort_tracer, ncol = 1) +
     theme_bw() +
-    theme(axis.text = element_text(size = 14),
+    theme(axis.text = element_text(size = 12),
           axis.title = element_text(size = 12),
-          plot.title = element_text(size = 16, hjust = 0.5, face = "bold"),
+          plot.title = element_text(size = 14, hjust = 0.5, face = "bold"),
           panel.grid.minor = element_blank(),
           legend.text = element_text(size = 12),
           legend.position = "bottom",
           legend.background = element_rect(fill = NA, colour = "grey"),
           panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
           strip.text = element_text(size = 16, hjust = 0.5, face = "bold"),
-          plot.margin = margin(t = 0, r = 0.5, b = 0, l = 0, unit = "cm"))
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
 }
 
 ## --- Build one subplot per comparison ---
@@ -784,4 +803,839 @@ png(paste0(out_dir, "/baseline_pairwise_bland_altman_cohort.png"),
 print(p_ba)
 dev.off()
 
+```
+
+
+<!-- ======================================================================= -->
+<!-- Added: Bland-Altman summary statistics + amyloid-status stratification   -->
+<!-- ======================================================================= -->
+
+## Bland-Altman summary statistics
+
+The chunks below surface the per-panel Bland-Altman statistics (bias, SD of the
+differences, 95% limits of agreement, and n) that the plotting helpers compute
+internally. In every comparison the difference is `m1 - m2` (e.g. TEMPOS-WC minus
+Study-specific), so a **positive bias means m1 reads higher than m2**.
+
+Amyloid status is defined from the **study-specific** processing only: a
+participant is **A+** when `cl_Study-specific >= 20`. This label depends only on
+the reference pipeline, so each participant keeps a single, consistent A+/A-
+status across all three comparisons.
+
+```{r ba-stats-setup}
+library(flextable)
+library(officer)
+library(patchwork)
+
+## --- Per-group Bland-Altman stats for one comparison (difference = m1 - m2) ---
+## group_vars : character vector of grouping columns (e.g. c("cohort","tracer"))
+## by_amyloid : if TRUE, also returns A+/A- strata (plus an "Overall" row),
+##              amyloid from the study-specific CL (>= 20 = A+), fixed per participant.
+ba_stats_one <- function(m1, m2, group_vars, df = paired.df, by_amyloid = FALSE) {
+  sub <- df %>%
+    transmute(
+      participant_id,
+      across(all_of(group_vars)),
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]],
+      ref_cl = .data[["cl_Study-specific"]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      mean_cl = (x_cl + y_cl) / 2,
+      diff_cl = x_cl - y_cl,                                  # m1 - m2
+      amyloid = factor(ifelse(ref_cl >= 20, "A+", "A-"), levels = c("A+", "A-"))
+    )
+
+  ss <- function(d) {
+    d %>% summarise(
+      n      = n(),
+      bias   = mean(diff_cl),
+      mad    = mean(abs(diff_cl)),
+      sd_d   = sd(diff_cl),
+      loa_lo = bias - 1.96 * sd_d,
+      loa_hi = bias + 1.96 * sd_d,
+      .groups = "drop"
+    )
+  }
+
+  if (by_amyloid) {
+    overall <- sub %>%
+      group_by(across(all_of(group_vars))) %>% ss() %>%
+      mutate(amyloid = "Overall")
+    strat <- sub %>%
+      group_by(across(all_of(group_vars)), amyloid) %>% ss() %>%
+      mutate(amyloid = as.character(amyloid))
+    bind_rows(overall, strat) %>%
+      mutate(amyloid = factor(amyloid, levels = c("Overall", "A+", "A-")))
+  } else {
+    sub %>% group_by(across(all_of(group_vars))) %>% ss()
+  }
+}
+
+## --- Stack the three pairwise comparisons into one long table ---
+ba_stats_table <- function(group_vars, df = paired.df, by_amyloid = FALSE) {
+  pmap(comparisons, function(comparison, m1, m2) {
+    ba_stats_one(m1, m2, group_vars, df, by_amyloid) %>%
+      mutate(comparison = comparison)
+  }) %>%
+    bind_rows() %>%
+    mutate(comparison = factor(comparison, levels = comparisons$comparison))
+}
+
+## --- Formatting helpers -> presentable character columns ---
+fmt_num <- function(x)     ifelse(is.na(x), "\u2014", sprintf("%.1f", x))
+fmt_loa <- function(lo, hi) ifelse(is.na(lo) | is.na(hi), "\u2014",
+                                   sprintf("%.1f, %.1f", lo, hi))
+```
+
+### Task 1 — BA summary stats per plot
+
+```{r ba-stats-tables}
+## --- By cohort x tracer (matches baseline_pairwise_bland_altman.png) ---
+ba_ct <- ba_stats_table(c("cohort", "tracer"))
+ba_ct_disp <- ba_ct %>%
+  transmute(
+    Cohort = cohort, Tracer = tracer, Comparison = comparison,
+    N = n, Bias = fmt_num(bias), `Mean abs diff` = fmt_num(mad), SD = fmt_num(sd_d),
+    `95% LoA` = fmt_loa(loa_lo, loa_hi)
+  ) %>%
+  arrange(Cohort, Tracer, Comparison)
+ba_ct_disp
+
+## --- By cohort only (matches baseline_pairwise_bland_altman_cohort.png) ---
+ba_c <- ba_stats_table(c("cohort"))
+ba_c_disp <- ba_c %>%
+  transmute(
+    Cohort = cohort, Comparison = comparison,
+    N = n, Bias = fmt_num(bias), `Mean abs diff` = fmt_num(mad), SD = fmt_num(sd_d),
+    `95% LoA` = fmt_loa(loa_lo, loa_hi)
+  ) %>%
+  arrange(Cohort, Comparison)
+ba_c_disp
+```
+
+### Task 2 — BA summary stats stratified by amyloid status
+
+```{r ba-stats-tables-amyloid}
+## --- By cohort x tracer, split into Overall / A+ / A- ---
+ba_ct_amy <- ba_stats_table(c("cohort", "tracer"), by_amyloid = TRUE)
+ba_ct_amy_disp <- ba_ct_amy %>%
+  transmute(
+    Cohort = cohort, Tracer = tracer, Comparison = comparison,
+    Amyloid = amyloid,
+    N = n, Bias = fmt_num(bias), `Mean abs diff` = fmt_num(mad), SD = fmt_num(sd_d),
+    `95% LoA` = fmt_loa(loa_lo, loa_hi)
+  ) %>%
+  arrange(Cohort, Tracer, Comparison, Amyloid)
+ba_ct_amy_disp
+
+## --- By cohort only, split into Overall / A+ / A- ---
+ba_c_amy <- ba_stats_table(c("cohort"), by_amyloid = TRUE)
+ba_c_amy_disp <- ba_c_amy %>%
+  transmute(
+    Cohort = cohort, Comparison = comparison,
+    Amyloid = amyloid,
+    N = n, Bias = fmt_num(bias), `Mean abs diff` = fmt_num(mad), SD = fmt_num(sd_d),
+    `95% LoA` = fmt_loa(loa_lo, loa_hi)
+  ) %>%
+  arrange(Cohort, Comparison, Amyloid)
+ba_c_amy_disp
+```
+
+### Full combined dataset (not stratified by cohort/tracer)
+
+```{r ba-stats-tables-combined}
+## Pool the whole dataset by grouping on a single constant column, so the same
+## helpers give the combined-cohort bias / SD / LoA / n per comparison.
+paired_all <- paired.df %>% mutate(dataset = "All")
+
+## --- Overall: one row per comparison ---
+ba_all <- ba_stats_table("dataset", df = paired_all)
+ba_all_disp <- ba_all %>%
+  transmute(
+    Comparison = comparison,
+    N = n, Bias = fmt_num(bias), `Mean abs diff` = fmt_num(mad), SD = fmt_num(sd_d),
+    `95% LoA` = fmt_loa(loa_lo, loa_hi)
+  ) %>%
+  arrange(Comparison)
+ba_all_disp
+
+## --- Split into Overall / A+ / A- ---
+ba_all_amy <- ba_stats_table("dataset", df = paired_all, by_amyloid = TRUE)
+ba_all_amy_disp <- ba_all_amy %>%
+  transmute(
+    Comparison = comparison, Amyloid = amyloid,
+    N = n, Bias = fmt_num(bias), `Mean abs diff` = fmt_num(mad), SD = fmt_num(sd_d),
+    `95% LoA` = fmt_loa(loa_lo, loa_hi)
+  ) %>%
+  arrange(Comparison, Amyloid)
+ba_all_amy_disp
+```
+
+### Export the summary tables to PowerPoint
+
+```{r ba-stats-pptx}
+## Reusable flextable builder (mirrors the agreement_table styling)
+make_ft <- function(dat, merge_cols) {
+  left_cols <- intersect(c("Cohort", "Tracer", "Comparison", "Amyloid"), names(dat))
+  ft <- flextable(dat) %>%
+    theme_booktabs() %>%
+    align(align = "center", part = "all") %>%
+    align(j = left_cols, align = "left", part = "all") %>%
+    bold(part = "header") %>%
+    fontsize(size = 9,  part = "all") %>%
+    fontsize(size = 10, part = "header")
+  if (length(merge_cols)) {
+    ft <- ft %>%
+      merge_v(j = merge_cols) %>%
+      valign(valign = "top", part = "body")
+  }
+  ft %>% autofit() %>% fit_to_width(max_width = 9.5)
+}
+
+add_table_slide <- function(pptx, ft, title) {
+  pptx %>%
+    add_slide(layout = "Title and Content", master = "Office Theme") %>%
+    ph_with(value = title, location = ph_location_type(type = "title")) %>%
+    ph_with(value = ft,
+            location = ph_location(left = 0.25, top = 1.2, width = 9.5, height = 5.5))
+}
+
+ft_ct     <- make_ft(ba_ct_disp,     c("Cohort", "Tracer"))
+ft_c      <- make_ft(ba_c_disp,      c("Cohort"))
+ft_ct_amy <- make_ft(ba_ct_amy_disp, c("Cohort", "Tracer", "Comparison"))
+ft_c_amy  <- make_ft(ba_c_amy_disp,  c("Cohort", "Comparison"))
+ft_all     <- make_ft(ba_all_disp,     character(0))
+ft_all_amy <- make_ft(ba_all_amy_disp, "Comparison")
+
+out_pptx <- file.path(out_dir, "bland_altman_stats.pptx")
+read_pptx() %>%
+  add_table_slide(ft_all,     "Bland-Altman summary \u2014 full dataset") %>%
+  add_table_slide(ft_all_amy, "Bland-Altman summary by amyloid status \u2014 full dataset") %>%
+  add_table_slide(ft_ct,     "Bland-Altman summary \u2014 cohort \u00d7 tracer") %>%
+  add_table_slide(ft_c,      "Bland-Altman summary \u2014 cohort") %>%
+  add_table_slide(ft_ct_amy, "Bland-Altman summary by amyloid status \u2014 cohort \u00d7 tracer") %>%
+  add_table_slide(ft_c_amy,  "Bland-Altman summary by amyloid status \u2014 cohort") %>%
+  print(target = out_pptx)
+
+out_pptx
+```
+
+## Bland-Altman plots coloured by amyloid status (cohort x tracer)
+
+```{r ba-amyloid-plot}
+## --- Colours for amyloid status ---
+AMY_COLS <- c(`A+` = "#D55E00", `A-` = "#0072B2")
+
+## --- Helper: BA plot faceted by cohort x tracer, coloured by amyloid status.
+## Bias / 95% LoA lines and the annotation text are computed separately for
+## A+ and A- within each panel; amyloid is from the study-specific CL (>= 20).
+make_bland_altman_amyloid <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id, cohort, tracer,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]],
+      ref_cl = .data[["cl_Study-specific"]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      mean_cl       = (x_cl + y_cl) / 2,
+      diff_cl       = x_cl - y_cl,                            # m1 - m2
+      amyloid       = factor(ifelse(ref_cl >= 20, "A+", "A-"), levels = c("A+", "A-")),
+      cohort_tracer = paste(cohort, tracer, sep = " / ")
+    )
+
+  # Order facets by cohort then tracer (matches the other BA figures)
+  ct_levels <- sub %>%
+    distinct(cohort, tracer, cohort_tracer) %>%
+    arrange(cohort, tracer) %>%
+    pull(cohort_tracer)
+  sub <- sub %>% mutate(cohort_tracer = factor(cohort_tracer, levels = ct_levels))
+
+  # Per-panel, per-amyloid bias and 95% limits of agreement
+  stats.df <- sub %>%
+    group_by(cohort_tracer, amyloid) %>%
+    summarise(
+      n      = n(),
+      bias   = mean(diff_cl),
+      sd_d   = sd(diff_cl),
+      loa_lo = bias - 1.96 * sd_d,
+      loa_hi = bias + 1.96 * sd_d,
+      .groups = "drop"
+    ) %>%
+    mutate(
+      label = ifelse(
+        is.na(sd_d),
+        sprintf("%s: bias = %.1f\nLoA: \u2014\nn = %d", amyloid, bias, n),
+        sprintf("%s: bias = %.1f\nLoA: %.1f, %.1f\nn = %d",
+                amyloid, bias, loa_lo, loa_hi, n)
+      ),
+      # A+ annotation at top-left, A- at top-right so the two blocks don't overlap
+      x_pos  = ifelse(amyloid == "A+", Inf, -Inf),
+      h_just = ifelse(amyloid == "A+",1.05, -0.05)
+    )
+
+  ggplot(sub, aes(x = mean_cl, y = diff_cl)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(data = stats.df,
+               aes(yintercept = bias, color = amyloid),
+               linewidth = 0.6, show.legend = FALSE) +
+    geom_hline(data = filter(stats.df, !is.na(loa_lo)),
+               aes(yintercept = loa_lo, color = amyloid),
+               linetype = "dotted", linewidth = 0.6, show.legend = FALSE) +
+    geom_hline(data = filter(stats.df, !is.na(loa_hi)),
+               aes(yintercept = loa_hi, color = amyloid),
+               linetype = "dotted", linewidth = 0.6, show.legend = FALSE) +
+    geom_point(aes(color = amyloid), alpha = 0.5, size = 1.2) +
+    geom_text(data = stats.df,
+              aes(x = x_pos, y = Inf, label = label, color = amyloid, hjust = h_just),
+              vjust = 1.1, size = 3, show.legend = FALSE, inherit.aes = FALSE) +
+    scale_color_manual(values = AMY_COLS, name = "Amyloid status", drop = FALSE) +
+    labs(x = paste0("Mean CL (", m1, ", ", m2, ")"),
+         y = paste0("Difference in CL (", m1, " - ", m2, ")")) +
+    facet_wrap(~ cohort_tracer, ncol = 1) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 12),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 14, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.text = element_text(size = 12),
+          legend.title = element_text(size = 12, face = "bold"),
+          legend.position = "bottom",
+          legend.background = element_rect(fill = NA, colour = "grey"),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          strip.text = element_text(size = 16, hjust = 0.5, face = "bold"),
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
+}
+
+## --- Build one subplot per comparison ---
+ba_plots_amy <- pmap(comparisons, function(comparison, m1, m2) make_bland_altman_amyloid(m1, m2))
+
+## --- Share y-axis range across subplots (mirrors the other BA figures) ---
+all_diffs <- pmap(comparisons, function(comparison, m1, m2) {
+  paired.df[[paste0("cl_", m1)]] - paired.df[[paste0("cl_", m2)]]
+}) %>% unlist(use.names = FALSE)
+y_lo  <- min(all_diffs, na.rm = TRUE)
+y_hi  <- max(all_diffs, na.rm = TRUE)
+y_pad <- 0.1 * (y_hi - y_lo)
+ba_plots_amy <- map(ba_plots_amy, ~ .x + coord_cartesian(ylim = c(y_lo - y_pad, y_hi + y_pad)))
+
+## --- Combine: one column per comparison, collect the shared legend ---
+p_ba_amy <- wrap_plots(ba_plots_amy, nrow = 1) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+p_ba_amy
+
+## --- Save ---
+n_comp   <- length(ba_plots_amy)
+n_combos <- length(unique(paste(paired.df$cohort, paired.df$tracer)))
+png(paste0(out_dir, "/baseline_pairwise_bland_altman_amyloid.png"),
+    res = 600, units = "in",
+    width = 3.5 * n_comp, height = 1.5 + 2 * n_combos)
+print(p_ba_amy)
+dev.off()
+```
+
+## Bland-Altman plot — full combined dataset
+
+```{r ba-combined-plot}
+## Single-panel Bland-Altman for the whole cohort pooled (no cohort/tracer facets).
+## Comparison shown as the panel title since there are no facet strips here.
+make_bland_altman_all <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      mean_cl = (x_cl + y_cl) / 2,
+      diff_cl = x_cl - y_cl                 # m1 - m2
+    )
+
+  stats.df <- sub %>%
+    summarise(
+      n      = n(),
+      bias   = mean(diff_cl),
+      sd_d   = sd(diff_cl),
+      loa_lo = bias - 1.96 * sd_d,
+      loa_hi = bias + 1.96 * sd_d,
+      .groups = "drop"
+    ) %>%
+    mutate(
+      label = sprintf("bias = %.1f\nLoA: %.1f, %.1f\nn = %d",
+                      bias, loa_lo, loa_hi, n)
+    )
+
+  ggplot(sub, aes(x = mean_cl, y = diff_cl)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(data = stats.df, aes(yintercept = bias),
+               color = cbbPalette[7], linewidth = 0.6) +
+    geom_hline(data = stats.df, aes(yintercept = loa_lo),
+               color = cbbPalette[5], linetype = "dotted", linewidth = 0.6) +
+    geom_hline(data = stats.df, aes(yintercept = loa_hi),
+               color = cbbPalette[5], linetype = "dotted", linewidth = 0.6) +
+    geom_point(alpha = 0.5, size = 1.2) +
+    geom_text(data = stats.df,
+              aes(x = -Inf, y = Inf, label = label),
+              hjust = -0.05, vjust = 1.1, size = 3, inherit.aes = FALSE) +
+    labs(title = paste0(m1, " - ", m2),
+         x = paste0("Mean CL (", m1, ", ", m2, ")"),
+         y = paste0("Difference in CL (", m1, " - ", m2, ")")) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 12),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 14, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.position = "none",
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
+}
+
+## --- Build one subplot per comparison ---
+ba_plots_all <- pmap(comparisons, function(comparison, m1, m2) make_bland_altman_all(m1, m2))
+
+## --- Share y-axis range across subplots ---
+all_diffs <- pmap(comparisons, function(comparison, m1, m2) {
+  paired.df[[paste0("cl_", m1)]] - paired.df[[paste0("cl_", m2)]]
+}) %>% unlist(use.names = FALSE)
+y_lo  <- min(all_diffs, na.rm = TRUE)
+y_hi  <- max(all_diffs, na.rm = TRUE)
+y_pad <- 0.1 * (y_hi - y_lo)
+ba_plots_all <- map(ba_plots_all, ~ .x + coord_cartesian(ylim = c(y_lo - y_pad, y_hi + y_pad)))
+
+p_ba_all <- wrap_plots(ba_plots_all, nrow = 1)
+p_ba_all
+
+n_comp <- length(ba_plots_all)
+png(paste0(out_dir, "/baseline_pairwise_bland_altman_combined.png"),
+    res = 600, units = "in", width = 3.5 * n_comp, height = 4.5)
+print(p_ba_all)
+dev.off()
+```
+
+## Bland-Altman plot — full combined dataset by amyloid status
+
+```{r ba-combined-plot-amyloid}
+## Single-panel BA for the whole cohort pooled, coloured by amyloid status,
+## with separate A+ / A- bias, LoA and annotation. Uses AMY_COLS defined above.
+make_bland_altman_all_amyloid <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]],
+      ref_cl = .data[["cl_Study-specific"]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      mean_cl = (x_cl + y_cl) / 2,
+      diff_cl = x_cl - y_cl,                # m1 - m2
+      amyloid = factor(ifelse(ref_cl >= 20, "A+", "A-"), levels = c("A+", "A-"))
+    )
+
+  stats.df <- sub %>%
+    group_by(amyloid) %>%
+    summarise(
+      n      = n(),
+      bias   = mean(diff_cl),
+      sd_d   = sd(diff_cl),
+      loa_lo = bias - 1.96 * sd_d,
+      loa_hi = bias + 1.96 * sd_d,
+      .groups = "drop"
+    ) %>%
+    mutate(
+      label = ifelse(
+        is.na(sd_d),
+        sprintf("%s: bias = %.1f\nLoA: \u2014\nn = %d", amyloid, bias, n),
+        sprintf("%s: bias = %.1f\nLoA: %.1f, %.1f\nn = %d",
+                amyloid, bias, loa_lo, loa_hi, n)
+      ),
+      # A+ annotation at top-right, A- at top-left so the two blocks don't overlap
+      x_pos  = ifelse(amyloid == "A+", Inf, -Inf),
+      h_just = ifelse(amyloid == "A+", 1.05, -0.05)
+    )
+
+  ggplot(sub, aes(x = mean_cl, y = diff_cl)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(data = stats.df, aes(yintercept = bias, color = amyloid),
+               linewidth = 0.6, show.legend = FALSE) +
+    geom_hline(data = filter(stats.df, !is.na(loa_lo)),
+               aes(yintercept = loa_lo, color = amyloid),
+               linetype = "dotted", linewidth = 0.6, show.legend = FALSE) +
+    geom_hline(data = filter(stats.df, !is.na(loa_hi)),
+               aes(yintercept = loa_hi, color = amyloid),
+               linetype = "dotted", linewidth = 0.6, show.legend = FALSE) +
+    geom_point(aes(color = amyloid), alpha = 0.5, size = 1.2) +
+    geom_text(data = stats.df,
+              aes(x = x_pos, y = Inf, label = label, color = amyloid, hjust = h_just),
+              vjust = 1.1, size = 3, show.legend = FALSE, inherit.aes = FALSE) +
+    scale_color_manual(values = AMY_COLS, name = "Amyloid status", drop = FALSE) +
+    labs(title = paste0(m1, " - ", m2),
+         x = paste0("Mean CL (", m1, ", ", m2, ")"),
+         y = paste0("Difference in CL (", m1, " - ", m2, ")")) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 12),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 14, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.text = element_text(size = 12),
+          legend.title = element_text(size = 12, face = "bold"),
+          legend.position = "bottom",
+          legend.background = element_rect(fill = NA, colour = "grey"),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
+}
+
+ba_plots_all_amy <- pmap(comparisons, function(comparison, m1, m2) make_bland_altman_all_amyloid(m1, m2))
+
+all_diffs <- pmap(comparisons, function(comparison, m1, m2) {
+  paired.df[[paste0("cl_", m1)]] - paired.df[[paste0("cl_", m2)]]
+}) %>% unlist(use.names = FALSE)
+y_lo  <- min(all_diffs, na.rm = TRUE)
+y_hi  <- max(all_diffs, na.rm = TRUE)
+y_pad <- 0.1 * (y_hi - y_lo)
+ba_plots_all_amy <- map(ba_plots_all_amy, ~ .x + coord_cartesian(ylim = c(y_lo - y_pad, y_hi + y_pad)))
+
+p_ba_all_amy <- wrap_plots(ba_plots_all_amy, nrow = 1) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+p_ba_all_amy
+
+n_comp <- length(ba_plots_all_amy)
+png(paste0(out_dir, "/baseline_pairwise_bland_altman_combined_amyloid.png"),
+    res = 600, units = "in", width = 3.5 * n_comp, height = 5)
+print(p_ba_all_amy)
+dev.off()
+```
+
+## Scatter plot — full combined dataset
+
+```{r ba-combined-scatter}
+## Single-panel method-comparison scatter for the whole cohort pooled
+## (no cohort/tracer facets), one panel per comparison. Shows the linear
+## regression fit, a dashed 1:1 identity line, and the fitted equation
+## (coefficients to 1 d.p.) with R-squared (2 d.p.). x and y share one range.
+make_scatter_all <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl))
+
+  ## Regression of y (m2) on x (m1)
+  fit <- lm(y_cl ~ x_cl, data = sub)
+  b0  <- unname(coef(fit)[1])
+  b1  <- unname(coef(fit)[2])
+  r2  <- summary(fit)$r.squared
+  op  <- ifelse(b1 >= 0, "+", "-")
+  eq_label <- sprintf("y = %.1f %s %.1fx\nR\u00b2 = %.2f", b0, op, abs(b1), r2)
+
+  ggplot(sub, aes(x = x_cl, y = y_cl)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(yintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_point(alpha = 0.5, size = 1.2) +
+    geom_smooth(method = "lm", se = TRUE, color = "red", linewidth = 0.6) +
+    annotate("text", x = -Inf, y = Inf, label = eq_label,
+             hjust = -0.05, vjust = 1.1, size = 3.2) +
+    coord_equal() +
+    labs(title = paste0(m1, " vs ", m2),
+         x = paste(m1, "CL"),
+         y = paste(m2, "CL")) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 12),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 14, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.position = "none",
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
+}
+
+## --- Build one subplot per comparison ---
+scatter_plots_all <- pmap(comparisons, function(comparison, m1, m2) make_scatter_all(m1, m2))
+
+## --- Give x and y a single shared square range across all subplots ---
+all_vals <- paired.df %>% select(starts_with("cl_")) %>% unlist(use.names = FALSE)
+ax_lo <- min(all_vals, na.rm = TRUE)
+ax_hi <- max(all_vals, na.rm = TRUE)
+scatter_plots_all <- map(scatter_plots_all,
+                         ~ .x + coord_equal(xlim = c(ax_lo, ax_hi),
+                                            ylim = c(ax_lo, ax_hi)))
+
+p_scatter_all <- wrap_plots(scatter_plots_all, nrow = 1)
+p_scatter_all
+
+n_comp <- length(scatter_plots_all)
+png(paste0(out_dir, "/baseline_pairwise_scatter_combined.png"),
+    res = 600, units = "in", width = 3.5 * n_comp, height = 4.5)
+print(p_scatter_all)
+dev.off()
+```
+
+## Scatter plots coloured by amyloid status (cohort x tracer)
+
+```{r ba-amyloid-scatter}
+## Faceted method-comparison scatter coloured by amyloid status, pairing with
+## the cohort x tracer Bland-Altman amyloid figure. One regression line (+SE)
+## per amyloid group, dashed 1:1 identity line, dashed 20 CL guides, equal axes.
+## Amyloid is from the study-specific CL (>= 20 = A+), as elsewhere.
+make_scatter_amyloid <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id, cohort, tracer,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]],
+      ref_cl = .data[["cl_Study-specific"]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(
+      amyloid       = factor(ifelse(ref_cl >= 20, "A+", "A-"), levels = c("A+", "A-")),
+      cohort_tracer = paste(cohort, tracer, sep = " / ")
+    )
+
+  ct_levels <- sub %>%
+    distinct(cohort, tracer, cohort_tracer) %>%
+    arrange(cohort, tracer) %>%
+    pull(cohort_tracer)
+  sub <- sub %>% mutate(cohort_tracer = factor(cohort_tracer, levels = ct_levels))
+
+  ggplot(sub, aes(x = x_cl, y = y_cl)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(yintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_point(aes(color = amyloid), alpha = 0.5, size = 1.2) +
+    geom_smooth(aes(color = amyloid, fill = amyloid), method = "lm", se = TRUE, linewidth = 0.6) +
+    scale_color_manual(values = AMY_COLS, name = "Amyloid status", drop = FALSE) +
+    scale_fill_manual(values = AMY_COLS, guide = "none") +
+    coord_cartesian() +
+    labs(x = paste(m1, "CL"),
+         y = paste(m2, "CL")) +
+    facet_wrap(~ cohort_tracer, ncol = 1) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 12),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 14, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.text = element_text(size = 12),
+          legend.title = element_text(size = 12, face = "bold"),
+          legend.position = "bottom",
+          legend.background = element_rect(fill = NA, colour = "grey"),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          strip.text = element_text(size = 16, hjust = 0.5, face = "bold"),
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
+}
+
+scatter_plots_amy <- pmap(comparisons, function(comparison, m1, m2) make_scatter_amyloid(m1, m2))
+
+all_vals <- paired.df %>% select(starts_with("cl_")) %>% unlist(use.names = FALSE)
+ax_lo <- min(all_vals, na.rm = TRUE)
+ax_hi <- max(all_vals, na.rm = TRUE)
+scatter_plots_amy <- map(scatter_plots_amy,
+                         ~ .x + coord_cartesian(xlim = c(ax_lo, ax_hi), ylim = c(ax_lo, ax_hi)))
+
+p_scatter_amy <- wrap_plots(scatter_plots_amy, nrow = 1) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+p_scatter_amy
+
+n_comp   <- length(scatter_plots_amy)
+n_combos <- length(unique(paste(paired.df$cohort, paired.df$tracer)))
+png(paste0(out_dir, "/baseline_pairwise_scatter_amyloid.png"),
+    res = 600, units = "in",
+    width = 3.5 * n_comp, height = 1.5 + 2 * n_combos)
+print(p_scatter_amy)
+dev.off()
+```
+
+## Scatter plot — full combined dataset by amyloid status
+
+```{r ba-combined-scatter-amyloid}
+## Combined (pooled) scatter coloured by amyloid status, pairing with the
+## combined Bland-Altman amyloid figure. Per-group regression line (+SE) and
+## per-group fitted equation (coefficients 1 d.p.) with R-squared (2 d.p.).
+make_scatter_all_amyloid <- function(m1, m2, df = paired.df) {
+  sub <- df %>%
+    transmute(
+      participant_id,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]],
+      ref_cl = .data[["cl_Study-specific"]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl)) %>%
+    mutate(amyloid = factor(ifelse(ref_cl >= 20, "A+", "A-"), levels = c("A+", "A-")))
+
+  ## Per-amyloid-group regression coefficients for the annotation
+  fit_stats <- sub %>%
+    group_by(amyloid) %>%
+    group_modify(~ {
+      f <- lm(y_cl ~ x_cl, data = .x)
+      tibble(b0 = unname(coef(f)[1]),
+             b1 = unname(coef(f)[2]),
+             r2 = summary(f)$r.squared)
+    }) %>%
+    ungroup() %>%
+    mutate(
+      op     = ifelse(b1 >= 0, "+", "-"),
+      label  = sprintf("%s: y = %.1f %s %.1fx\nR\u00b2 = %.2f", amyloid, b0, op, abs(b1), r2),
+      x_pos  = ifelse(amyloid == "A+", Inf, -Inf),
+      h_just = ifelse(amyloid == "A+", 1.05, -0.05)
+    )
+
+  ggplot(sub, aes(x = x_cl, y = y_cl)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(yintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = 20, linetype = "dashed", color = "grey50") +
+    geom_point(aes(color = amyloid), alpha = 0.5, size = 1.2) +
+    geom_smooth(aes(color = amyloid, fill = amyloid), method = "lm", se = TRUE, linewidth = 0.6) +
+    geom_text(data = fit_stats,
+              aes(x = x_pos, y = Inf, label = label, color = amyloid, hjust = h_just),
+              vjust = 1.1, size = 3, show.legend = FALSE, inherit.aes = FALSE) +
+    scale_color_manual(values = AMY_COLS, name = "Amyloid status", drop = FALSE) +
+    scale_fill_manual(values = AMY_COLS, guide = "none") +
+    coord_equal() +
+    labs(title = paste0(m1, " vs ", m2),
+         x = paste(m1, "CL"),
+         y = paste(m2, "CL")) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 12),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 14, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.text = element_text(size = 12),
+          legend.title = element_text(size = 12, face = "bold"),
+          legend.position = "bottom",
+          legend.background = element_rect(fill = NA, colour = "grey"),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
+}
+
+scatter_plots_all_amy <- pmap(comparisons, function(comparison, m1, m2) make_scatter_all_amyloid(m1, m2))
+
+all_vals <- paired.df %>% select(starts_with("cl_")) %>% unlist(use.names = FALSE)
+ax_lo <- min(all_vals, na.rm = TRUE)
+ax_hi <- max(all_vals, na.rm = TRUE)
+scatter_plots_all_amy <- map(scatter_plots_all_amy,
+                             ~ .x + coord_equal(xlim = c(ax_lo, ax_hi), ylim = c(ax_lo, ax_hi)))
+
+p_scatter_all_amy <- wrap_plots(scatter_plots_all_amy, nrow = 1) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+p_scatter_all_amy
+
+n_comp <- length(scatter_plots_all_amy)
+png(paste0(out_dir, "/baseline_pairwise_scatter_combined_amyloid.png"),
+    res = 600, units = "in", width = 3.5 * n_comp, height = 5)
+print(p_scatter_all_amy)
+dev.off()
+```
+
+## Bland-Altman plot — full cohort by PET age band
+
+```{r ba-combined-petage}
+## Attach baseline PET age to the paired data and bin it into four bands.
+## Bins are left-closed: <60, [60,70), [70,80), and >=80 (labelled ">80").
+age_lookup <- baseline.df %>%
+  group_by(participant_id, cohort, tracer) %>%
+  summarise(pet_age = dplyr::first(pet_age), .groups = "drop")
+
+paired_age.df <- paired.df %>%
+  left_join(age_lookup, by = c("participant_id", "cohort", "tracer")) %>%
+  mutate(age_bin = cut(pet_age,
+                       breaks = c(-Inf, 60, 70, 80, Inf),
+                       labels = c("<60", "60-70", "70-80", ">80"),
+                       right  = FALSE))
+
+## Full cohort pooled (not stratified by cohort/tracer), faceted by PET age band.
+make_bland_altman_age <- function(m1, m2, df = paired_age.df) {
+  sub <- df %>%
+    transmute(
+      participant_id,
+      age_bin,
+      x_cl = .data[[paste0("cl_", m1)]],
+      y_cl = .data[[paste0("cl_", m2)]]
+    ) %>%
+    filter(!is.na(x_cl) & !is.na(y_cl) & !is.na(age_bin)) %>%
+    mutate(
+      mean_cl = (x_cl + y_cl) / 2,
+      diff_cl = x_cl - y_cl                 # m1 - m2
+    )
+
+  # Per-age-band bias and 95% limits of agreement
+  stats.df <- sub %>%
+    group_by(age_bin) %>%
+    summarise(
+      n      = n(),
+      bias   = mean(diff_cl),
+      sd_d   = sd(diff_cl),
+      loa_lo = bias - 1.96 * sd_d,
+      loa_hi = bias + 1.96 * sd_d,
+      .groups = "drop"
+    ) %>%
+    mutate(
+      label = ifelse(
+        is.na(sd_d),
+        sprintf("bias = %.1f\nLoA: \u2014\nn = %d", bias, n),
+        sprintf("bias = %.1f\nLoA: %.1f, %.1f\nn = %d", bias, loa_lo, loa_hi, n)
+      )
+    )
+
+  ggplot(sub, aes(x = mean_cl, y = diff_cl)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_hline(data = stats.df, aes(yintercept = bias),
+               color = cbbPalette[7], linewidth = 0.6) +
+    geom_hline(data = stats.df, aes(yintercept = loa_lo),
+               color = cbbPalette[5], linetype = "dotted", linewidth = 0.6) +
+    geom_hline(data = stats.df, aes(yintercept = loa_hi),
+               color = cbbPalette[5], linetype = "dotted", linewidth = 0.6) +
+    geom_point(alpha = 0.5, size = 1.2) +
+    geom_text(data = stats.df,
+              aes(x = -Inf, y = Inf, label = label),
+              hjust = -0.05, vjust = 1.1, size = 3, inherit.aes = FALSE) +
+    labs(x = paste0("Mean CL (", m1, ", ", m2, ")"),
+         y = paste0("Difference in CL (", m1, " - ", m2, ")")) +
+    facet_wrap(~ age_bin, ncol = 1, drop = FALSE) +
+    theme_bw() +
+    theme(axis.text = element_text(size = 12),
+          axis.title = element_text(size = 12),
+          plot.title = element_text(size = 16, hjust = 0.5, face = "bold"),
+          panel.grid.minor = element_blank(),
+          legend.text = element_text(size = 12),
+          legend.position = "bottom",
+          legend.background = element_rect(fill = NA, colour = "grey"),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+          strip.text = element_text(size = 16, hjust = 0.5, face = "bold"),
+          plot.margin = margin(t = 0, r = 0.75, b = 0, l = 0, unit = "cm"))
+}
+
+## --- Build one subplot per comparison (the three columns) ---
+ba_plots_age <- pmap(comparisons, function(comparison, m1, m2) make_bland_altman_age(m1, m2))
+
+## --- Share y-axis range across subplots ---
+all_diffs <- pmap(comparisons, function(comparison, m1, m2) {
+  paired.df[[paste0("cl_", m1)]] - paired.df[[paste0("cl_", m2)]]
+}) %>% unlist(use.names = FALSE)
+y_lo  <- min(all_diffs, na.rm = TRUE)
+y_hi  <- max(all_diffs, na.rm = TRUE)
+y_pad <- 0.1 * (y_hi - y_lo)
+ba_plots_age <- map(ba_plots_age, ~ .x + coord_cartesian(ylim = c(y_lo - y_pad, y_hi + y_pad)))
+
+## --- Combine: 3 columns (comparisons) x 4 rows (PET age bands) ---
+p_ba_age <- wrap_plots(ba_plots_age, nrow = 1)
+p_ba_age
+
+## --- Save: width scales with comparisons, height with the 4 age bands ---
+n_comp <- length(ba_plots_age)
+n_bins <- nlevels(paired_age.df$age_bin)
+png(paste0(out_dir, "/baseline_pairwise_bland_altman_petage.png"),
+    res = 600, units = "in",
+    width = 3.5 * n_comp, height = 1.5 + 2 * n_bins)
+print(p_ba_age)
+dev.off()
 ```
