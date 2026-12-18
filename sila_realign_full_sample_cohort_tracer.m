@@ -67,7 +67,7 @@ addpath('G:/Team/Betthauser_LAB/Analyses/wcoath/projects/MRguided_SILA/scripts/S
 % =========================================================================
 % CONFIGURATION  (matches the bootstrap driver as closely as possible)
 % =========================================================================
-output_dir = 'G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/stratified_paired_bootstrap_cohort_tracer_trunc';
+output_dir = 'G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/stratified_shared_bootstrap_cohort_tracer_trunc';
 realign_dir = fullfile(output_dir, 'realign_full_sample');
 if ~exist(realign_dir, 'dir'); mkdir(realign_dir); end
 

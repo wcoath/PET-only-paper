@@ -1,0 +1,681 @@
+---
+title: "Dementia Risk by Amyloid Duration"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+---
+
+## Overview
+
+This analysis estimates the risk of dementia (global CDR $\geq$ 1) as a function of **amyloid
+duration**: the time elapsed since each participant's estimated age of amyloid onset (EAOA).
+Amyloid duration at each CDR visit = age at appointment $-$ EAOA.
+
+**Sample.** Participants who were A+ by their last scan and have an EAOA estimate. People who
+never reached A+ have no observed amyloid duration and are excluded from the survival analysis
+(their extrapolated durations are included, flagged, in the visit-level table).
+
+**Main method: Turnbull (interval-censored) estimation.**
+
+- **Dementia timing.** Each participant's dementia onset is only known to lie between their
+  last CDR < 1 visit (`L`) and their first CDR $\geq$ 1 visit (`R`), on the amyloid-duration time
+  scale. The Turnbull nonparametric maximum likelihood estimator uses that interval directly.
+  Participants who never reach CDR $\geq$ 1 are right-censored at their last visit (`R` = $\infty$).
+- **Group comparisons** use the interval-censored log-rank test (`interval::ictest`).
+- **Multivariable models** use a semi-parametric proportional hazards model for interval-censored
+  data (`icenReg::ic_sp`) with bootstrap standard errors.
+- **Limitation.** These methods do not accommodate left truncation (delayed entry): each
+  participant is treated as under observation from amyloid onset, even when their first CDR
+  visit occurred years later. This can understate early risk.
+
+**Exclusions.** No CDR visits; dementia at the first CDR visit (never observed dementia-free);
+dementia before the estimated amyloid onset; and no CDR follow-up after amyloid onset.
+
+**Sensitivity analyses.**
+
+1. **Kaplan-Meier and Cox models with delayed entry.** Dementia onset is placed at the interval
+   midpoint; participants enter the risk set at their first CDR visit after amyloid onset.
+2. **Turnbull estimation restricted to early entry.** Only participants whose first CDR visit was
+   within 2 years of amyloid onset, for whom delayed entry matters least.
+3. **Uncertainty in the time origin.** The main analysis is repeated with the lower and upper
+   bounds of each participant's EAOA 95% CI as the time origin.
+
+**Other limitations.** Death is treated as non-informative censoring rather than a competing
+risk, so cumulative incidence is conditional on survival. CDR ascertainment and follow-up differ
+by cohort; multivariable models adjust for cohort.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+```
+
+```{r inputs}
+## =============================================================================
+## Inputs and settings
+## =============================================================================
+library(survival)
+library(ggsurvfit)
+library(icenReg)
+library(interval)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+data_dir <- "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data"
+out_dir  <- "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/dementia_survival"
+tab_dir  <- file.path(out_dir, "tables")
+dir.create(tab_dir, recursive = TRUE, showWarnings = FALSE)
+
+## Participant-level file: one row per participant with EAOA, amyloid status and demographics
+eaoa_file     <- file.path(data_dir, "wcwm_pooled_survival_dataset_ADI_CDR.csv")
+## Longitudinal CDR visits: participant_id, age_at_appointment, global_cdr (.csv / .tsv / .txt)
+cdr_long_file <- file.path(data_dir, "cdr_20260501.csv")
+
+onset_col        <- "estaget0"              # time origin (EAOA point estimate)
+onset_lower_col  <- "boot_lower_estaget0"   # EAOA 95% CI bounds (time-origin sensitivity);
+onset_upper_col  <- "boot_upper_estaget0"   #   skipped if these columns are absent
+dementia_cdr     <- 1      # dementia = global CDR >= this value
+cum_times        <- c(5, 10, 15, 20)        # years since onset for risk tables
+onset_age_breaks <- c(-Inf, 65, 75, Inf)    # age-at-onset bands
+onset_age_labels <- c("<65", "65-74", "75+")
+min_at_risk_plot <- 10     # curves drawn until fewer than this many remain in follow-up
+early_entry_max  <- 2      # sensitivity: first CDR visit within this many years of onset
+ic_sp_bs         <- 100    # bootstrap samples for ic_sp standard errors
+
+## plotting
+pal_col <- c("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")
+pal_lty <- c("solid", "dashed", "dotdash", "dotted", "longdash", "twodash")
+x_lab   <- "Time since estimated amyloid onset (years)"
+y_lab   <- "Cumulative incidence of dementia (global CDR \u2265 1)"
+```
+
+```{r load data}
+## =============================================================================
+## Load and clean
+## =============================================================================
+part <- read.csv(eaoa_file) %>%
+  mutate(
+    participant_id = as.character(participant_id),
+    cohort       = factor(cohort, levels = c("ADNI", "OASIS", "WISC")),
+    sex          = factor(sex, levels = c("Male", "Female")),
+    apoe4_status = factor(apoe4_status, levels = c("noncarrier", "carrier"),
+                          labels = c("Non-carrier", "Carrier")),
+    apoe_geno    = factor(apoe_geno, levels = c("e3e3", "e4e4", "e3e4", "e2e4", "e2e3", "e2e2")),
+    ## e4 count from the cleaned genotype: missing / unrecognised genotype -> NA
+    e4_count = factor(case_when(
+      is.na(apoe_geno)                 ~ NA_real_,
+      apoe_geno == "e4e4"              ~ 2,
+      apoe_geno %in% c("e3e4", "e2e4") ~ 1,
+      TRUE                             ~ 0
+    ), levels = c(0, 1, 2), labels = c("Non-carrier", "Heterozygote", "Homozygote"))
+  )
+stopifnot(!anyDuplicated(part$participant_id))
+
+amy_pos <- part %>%
+  filter(amy_status_last == "positive", !is.na(.data[[onset_col]]))
+
+read_any <- function(f) {
+  if (grepl("\\.(tsv|txt)$", f, ignore.case = TRUE)) read.delim(f) else read.csv(f)
+}
+cdr_long <- read_any(cdr_long_file) %>%
+  transmute(participant_id = as.character(participant_id),
+            age            = as.numeric(age_at_appointment),
+            cdr_global     = as.numeric(global_cdr)) %>%
+  filter(!is.na(age), !is.na(cdr_global)) %>%
+  distinct()
+
+cat("CDR visits:", nrow(cdr_long), "from", n_distinct(cdr_long$participant_id), "participants;",
+    sum(unique(cdr_long$participant_id) %in% amy_pos$participant_id), "of these are A+ with an EAOA\n")
+```
+
+### Amyloid duration at each CDR visit
+
+For every CDR appointment, amyloid duration = age at appointment $-$ EAOA; negative values are
+visits before estimated onset. Durations based on the EAOA 95% CI bounds are also included. The
+visit-level table (`cdr_visits_amyloid_duration.csv`) covers everyone with an EAOA, flagged by
+`amy_status_last`; for A- participants the EAOA lies beyond their last scan, so their durations
+are extrapolated and are for description only.
+
+```{r visit durations}
+cdr_visits_dur <- cdr_long %>%
+  inner_join(part %>%
+               filter(!is.na(.data[[onset_col]])) %>%
+               select(participant_id, amy_status_last, cohort, sex, apoe_geno, apoe4_status,
+                      e4_count, any_of(c(onset_col, onset_lower_col, onset_upper_col))),
+             by = "participant_id") %>%
+  mutate(
+    amyloid_duration       = age - .data[[onset_col]],
+    amyloid_duration_lower = if (onset_upper_col %in% names(part)) age - .data[[onset_upper_col]] else NA_real_,
+    amyloid_duration_upper = if (onset_lower_col %in% names(part)) age - .data[[onset_lower_col]] else NA_real_,
+    dementia               = as.integer(cdr_global >= dementia_cdr)
+  ) %>%
+  arrange(participant_id, age) %>%
+  group_by(participant_id) %>%
+  mutate(visit_number = row_number(), n_visits = n()) %>%
+  ungroup() %>%
+  rename(age_at_appointment = age, global_cdr = cdr_global)
+
+write.csv(cdr_visits_dur, file.path(tab_dir, "cdr_visits_amyloid_duration.csv"), row.names = FALSE)
+
+visit_summary <- cdr_visits_dur %>%
+  group_by(amy_status_last) %>%
+  summarise(participants           = n_distinct(participant_id),
+            visits                 = n(),
+            visits_before_onset    = sum(amyloid_duration < 0),
+            visits_after_onset     = sum(amyloid_duration >= 0),
+            visits_cdr_ge_dementia = sum(dementia),
+            .groups = "drop")
+
+cat("Participants with an EAOA but no CDR visits:",
+    sum(!is.na(part[[onset_col]]) & !part$participant_id %in% cdr_long$participant_id),
+    "(A+:", sum(!amy_pos$participant_id %in% cdr_long$participant_id), ")\n")
+
+cdr_by_duration <- cdr_visits_dur %>%
+  filter(amy_status_last == "positive") %>%
+  mutate(duration_band = cut(amyloid_duration, breaks = c(-Inf, 0, 5, 10, 15, 20, Inf),
+                             right = FALSE,
+                             labels = c("<0", "0-5", "5-10", "10-15", "15-20", "20+"))) %>%
+  count(duration_band, global_cdr) %>%
+  pivot_wider(names_from = global_cdr, values_from = n, values_fill = 0, names_prefix = "CDR ")
+
+knitr::kable(visit_summary, caption = "CDR visits by amyloid status at last scan")
+knitr::kable(cdr_by_duration,
+             caption = "A+ participants: number of CDR visits by global CDR and years since estimated amyloid onset")
+```
+
+```{r build analysis data}
+## =============================================================================
+## One row per A+ participant on the amyloid-duration time scale
+## =============================================================================
+## Columns produced:
+##   onset_age  age at the chosen time origin
+##   L, R       dementia interval (years since onset); R = Inf if no dementia      [main]
+##   entry      years since onset at first CDR visit, floored at 0              [sensitivity]
+##   exit       interval midpoint (event) or last visit (censored)              [sensitivity]
+##   event      1 = dementia observed
+##   exclusion  reason the participant is excluded, NA if included
+build_dementia_data <- function(origin_col) {
+  base <- amy_pos %>%
+    mutate(onset_age = .data[[origin_col]]) %>%
+    filter(!is.na(onset_age))
+
+  per <- cdr_long %>%
+    inner_join(base %>% select(participant_id, onset_age), by = "participant_id") %>%
+    mutate(dur = age - onset_age,
+           dem = cdr_global >= dementia_cdr) %>%
+    arrange(participant_id, age) %>%
+    group_by(participant_id) %>%
+    summarise(
+      n_visits  = n(),
+      first_dur = dur[1],
+      dem_first = dem[1],
+      idx_dem   = if (any(dem)) which(dem)[1] else NA_integer_,
+      R         = if (!is.na(idx_dem)) dur[idx_dem] else Inf,   # first CDR >= 1 visit
+      L         = if (is.na(idx_dem)) dur[n()] else if (idx_dem > 1) dur[idx_dem - 1] else NA_real_,
+      .groups = "drop"
+    )
+
+  base %>%
+    left_join(per, by = "participant_id") %>%
+    mutate(
+      event = as.integer(is.finite(R)),
+      exclusion = case_when(
+        is.na(n_visits)     ~ "No CDR visits",
+        dem_first           ~ "Dementia at first CDR visit",
+        event == 1 & R <= 0 ~ "Dementia before estimated amyloid onset",
+        event == 0 & L <= 0 ~ "No CDR visit after estimated amyloid onset",
+        TRUE                ~ NA_character_
+      ),
+      L     = pmax(L, 0),
+      entry = pmax(first_dur, 0),
+      exit  = ifelse(event == 1, (L + R) / 2, L),
+      exclusion = ifelse(is.na(exclusion) & exit <= entry,
+                         "No CDR follow-up after first post-onset visit", exclusion),
+      onset_age_band = cut(onset_age, breaks = onset_age_breaks, labels = onset_age_labels, right = FALSE),
+      onset_age_10   = (onset_age - 70) / 10     # per 10 years, centred at 70
+    )
+}
+
+dem_all <- build_dementia_data(onset_col)
+dd      <- dem_all %>% filter(is.na(exclusion))
+
+flow <- bind_rows(
+  tibble(step = "Participants in EAOA file", n = nrow(part)),
+  tibble(step = "A+ by last scan with an EAOA estimate", n = nrow(amy_pos)),
+  dem_all %>% filter(!is.na(exclusion)) %>% count(exclusion) %>%
+    transmute(step = paste0("Excluded: ", exclusion), n = n),
+  tibble(step = "Analysis sample", n = nrow(dd)),
+  tibble(step = "Dementia events (CDR >= 1)", n = sum(dd$event))
+)
+write.csv(flow, file.path(tab_dir, "participant_flow.csv"), row.names = FALSE)
+knitr::kable(flow, caption = "Participant flow")
+```
+
+### Sample description
+
+```{r describe}
+group_vars <- c(apoe4_status   = "APOE e4 status",
+                e4_count       = "APOE e4 count",
+                sex            = "Sex",
+                onset_age_band = "Age at amyloid onset",
+                cohort         = "Cohort")
+
+describe_by <- function(d, g, label) {
+  d %>%
+    filter(!is.na(.data[[g]])) %>%
+    group_by(group = as.character(.data[[g]])) %>%
+    summarise(
+      n                   = n(),
+      events              = sum(event),
+      pct_events          = round(100 * mean(event), 1),
+      onset_age_median    = round(median(onset_age), 1),
+      entry_yrs_median    = round(median(entry), 1),
+      followup_yrs_median = round(median(exit), 1),
+      followup_yrs_max    = round(max(exit), 1),
+      .groups = "drop"
+    ) %>%
+    mutate(variable = label, .before = 1)
+}
+
+desc_table <- bind_rows(
+  describe_by(dd %>% mutate(all = "All"), "all", "Overall"),
+  bind_rows(Map(function(g, lab) describe_by(dd, g, lab), names(group_vars), group_vars))
+)
+write.csv(desc_table, file.path(tab_dir, "sample_description.csv"), row.names = FALSE)
+knitr::kable(desc_table,
+             caption = "Sample by group. entry / followup = years since amyloid onset at first CDR visit / at event (interval midpoint) or censoring.")
+```
+
+### Cumulative incidence of dementia by amyloid duration (Turnbull)
+
+```{r curves, out.width="75%", fig.align='center'}
+## =============================================================================
+## Helpers shared by main and sensitivity analyses
+## =============================================================================
+## method = "turnbull": Surv(L, R, type = "interval2")   (main)
+## method = "km":       Surv(entry, exit, event)         (delayed entry, midpoint)
+make_formula <- function(rhs, method = "turnbull") {
+  lhs <- if (method == "turnbull") quote(Surv(L, R, type = "interval2")) else quote(Surv(entry, exit, event))
+  eval(bquote(.(lhs) ~ .(rhs)))
+}
+
+fit_curve <- function(d, g = NULL, method = "turnbull") {
+  rhs <- if (is.null(g)) 1 else as.name(g)
+  f   <- make_formula(rhs, method)
+  eval(bquote(survfit2(.(f), data = d)))
+}
+
+## time at which only `min_at_risk_plot` participants remain in follow-up
+x_max <- sort(dd$exit, decreasing = TRUE)[min(min_at_risk_plot, nrow(dd))]
+
+plot_risk <- function(fit, title = NULL) {
+  k <- if (is.null(fit$strata)) 1 else length(fit$strata)
+  p <- ggsurvfit(fit, type = "risk", linetype_aes = TRUE, linewidth = 1) +
+    add_confidence_interval() +
+    scale_ggsurvfit(x_scales = list(breaks = seq(0, 50, by = 5))) +
+    labs(x = x_lab, y = y_lab, title = title) +
+    coord_cartesian(xlim = c(0, x_max), ylim = c(0, 1)) +
+    theme_bw() +
+    theme(
+      legend.position   = c(.15, .75),
+      legend.background = element_rect(fill = "white", color = "black"),
+      legend.title      = element_blank(),
+      legend.text       = element_text(size = 14),
+      legend.key.width  = unit(1.5, "cm"),
+      axis.title        = element_text(size = 16),
+      axis.text         = element_text(size = 13),
+      plot.title        = element_text(size = 18, face = "bold"),
+      panel.grid.minor  = element_blank()
+    )
+  if (k > 1) {
+    p <- p +
+      scale_color_manual(values = pal_col[seq_len(k)]) +
+      scale_fill_manual(values = pal_col[seq_len(k)]) +
+      scale_linetype_manual(values = pal_lty[seq_len(k)])
+  }
+  p
+}
+
+## =============================================================================
+## Main Turnbull curves
+## =============================================================================
+fits <- list(overall = fit_curve(dd))
+for (g in names(group_vars)) {
+  fits[[g]] <- fit_curve(dd %>% filter(!is.na(.data[[g]])), g)
+}
+
+for (nm in names(fits)) {
+  ttl <- if (nm == "overall") NULL else group_vars[[nm]]
+  p <- plot_risk(fits[[nm]], ttl)
+  print(p)
+  tiff(file.path(out_dir, paste0("dementia_risk_", nm, ".tiff")),
+       units = "in", width = 6.5, height = 5, res = 600)
+  print(p)
+  dev.off()
+}
+```
+
+```{r risk tables}
+## =============================================================================
+## Cumulative incidence at fixed amyloid durations + time to 25% / 50%
+## =============================================================================
+cum_risk_table <- function(fit, label) {
+  s <- summary(fit, times = cum_times, extend = FALSE)   # durations beyond follow-up dropped
+  strata_all <- if (is.null(fit$strata)) "Overall" else names(fit$strata)
+  s_strata   <- if (is.null(s$strata)) rep("Overall", length(s$time)) else as.character(s$strata)
+
+  est <- tibble(strata = s_strata, years = round(s$time, 6), n_risk = s$n.risk,
+                risk = 1 - s$surv, lower = 1 - s$upper, upper = 1 - s$lower)
+
+  expand_grid(strata = strata_all, years = round(cum_times, 6)) %>%
+    left_join(est, by = c("strata", "years")) %>%
+    mutate(variable = label, group = sub("^[^=]*=", "", strata), .before = 1) %>%
+    select(-strata)
+}
+
+fmt_pct_ci <- function(est, lo, hi) {
+  f <- function(x) sprintf("%.1f", 100 * x)
+  ifelse(is.na(est), "-",
+         paste0(f(est), "% (", ifelse(is.na(lo), "NE", f(lo)), ", ",
+                ifelse(is.na(hi), "NE", f(hi)), ")"))
+}
+
+fit_labels <- c(overall = "Overall", group_vars)
+
+cum_risk_long <- bind_rows(Map(cum_risk_table, fits, fit_labels[names(fits)]))
+cum_risk_wide <- cum_risk_long %>%
+  mutate(cell = fmt_pct_ci(risk, lower, upper), col = paste0(years, " years")) %>%
+  select(variable, group, col, cell) %>%
+  pivot_wider(names_from = col, values_from = cell)
+
+risk_quantile_table <- function(fit, label, probs = c(0.25, 0.5)) {
+  q <- quantile(fit, probs = probs, conf.int = TRUE)
+  if (is.list(q)) {
+    est <- q$quantile; lo <- q$lower; hi <- q$upper
+  } else {
+    est <- q; lo <- q * NA; hi <- q * NA
+  }
+  if (is.null(dim(est))) {
+    nm  <- if (is.null(fit$strata)) "Overall" else names(fit$strata)
+    est <- matrix(est, nrow = 1, dimnames = list(nm, NULL))
+    lo  <- matrix(lo, nrow = 1); hi <- matrix(hi, nrow = 1)
+  }
+  tibble(variable = label,
+         group    = rep(sub("^[^=]*=", "", rownames(est)), times = length(probs)),
+         cum_risk = rep(probs, each = nrow(est)),
+         years    = as.numeric(est),
+         lower    = as.numeric(lo),
+         upper    = as.numeric(hi))
+}
+
+risk_q_long <- bind_rows(Map(risk_quantile_table, fits, fit_labels[names(fits)]))
+risk_q_wide <- risk_q_long %>%
+  mutate(cell = ifelse(is.na(years), "NR",
+                       paste0(sprintf("%.1f", years), " (",
+                              ifelse(is.na(lower), "NR", sprintf("%.1f", lower)), ", ",
+                              ifelse(is.na(upper), "NR", sprintf("%.1f", upper)), ")")),
+         col = paste0("Years to ", cum_risk * 100, "%")) %>%
+  select(variable, group, col, cell) %>%
+  pivot_wider(names_from = col, values_from = cell)
+
+write.csv(cum_risk_long, file.path(tab_dir, "cumulative_risk_long.csv"), row.names = FALSE)
+write.csv(cum_risk_wide, file.path(tab_dir, "cumulative_risk_wide.csv"), row.names = FALSE)
+write.csv(risk_q_long,   file.path(tab_dir, "years_to_risk_long.csv"), row.names = FALSE)
+write.csv(risk_q_wide,   file.path(tab_dir, "years_to_risk_wide.csv"), row.names = FALSE)
+
+knitr::kable(cum_risk_wide,
+             caption = "Cumulative incidence of dementia (95% CI) by years since amyloid onset (Turnbull). '-' = beyond follow-up.")
+knitr::kable(risk_q_wide,
+             caption = "Years since amyloid onset at which cumulative incidence reaches 25% and 50% (95% CI; Turnbull). NR = not reached.")
+```
+
+### Group comparisons
+
+Interval-censored log-rank tests (`ictest`). Pairwise p-values are BH adjusted within each
+grouping variable.
+
+```{r group tests}
+run_ictest <- function(d, g) {
+  tst <- ictest(make_formula(as.name(g), "turnbull"), data = d)
+  data.frame(statistic = unname(tst$statistic)[1],
+             stat_name = names(tst$statistic)[1],
+             df        = if (!is.null(tst$parameter)) unname(tst$parameter)[1] else 1,
+             p_raw     = tst$p.value)
+}
+empty_test <- data.frame(statistic = NA_real_, stat_name = NA_character_, df = NA_real_, p_raw = NA_real_)
+
+overall_tests <- bind_rows(Map(function(g, lab) {
+  d <- dd %>% filter(!is.na(.data[[g]]))
+  d[[g]] <- droplevels(factor(d[[g]]))
+  tst <- tryCatch(run_ictest(d, g), error = function(e) empty_test)
+  cbind(data.frame(variable = lab, n = nrow(d), events = sum(d$event), n_groups = nlevels(d[[g]])), tst)
+}, names(group_vars), group_vars))
+rownames(overall_tests) <- NULL
+
+pairwise_tests <- function(d, g, lab) {
+  d <- d %>% filter(!is.na(.data[[g]]))
+  d[[g]] <- droplevels(factor(d[[g]]))
+  lv <- levels(d[[g]])
+  if (length(lv) < 2) return(NULL)
+
+  res <- lapply(combn(lv, 2, simplify = FALSE), function(p) {
+    sub <- d[d[[g]] %in% p, ]
+    sub[[g]] <- factor(sub[[g]], levels = p)
+    counts <- data.frame(
+      variable   = lab,
+      comparison = paste(p[2], "vs", p[1]),
+      group1 = p[1], n1 = sum(sub[[g]] == p[1]), events1 = sum(sub$event[sub[[g]] == p[1]]),
+      group2 = p[2], n2 = sum(sub[[g]] == p[2]), events2 = sum(sub$event[sub[[g]] == p[2]]),
+      stringsAsFactors = FALSE
+    )
+    cbind(counts, tryCatch(run_ictest(sub, g), error = function(e) empty_test))
+  })
+  out <- do.call(rbind, res)
+  out$p_adj <- p.adjust(out$p_raw, method = "BH")
+  out
+}
+
+pairwise_all <- bind_rows(Map(function(g, lab) pairwise_tests(dd, g, lab), names(group_vars), group_vars))
+rownames(pairwise_all) <- NULL
+
+write.csv(overall_tests, file.path(tab_dir, "group_tests_overall.csv"), row.names = FALSE)
+write.csv(pairwise_all,  file.path(tab_dir, "group_tests_pairwise.csv"), row.names = FALSE)
+
+knitr::kable(overall_tests, digits = 3, caption = "Interval-censored log-rank tests, overall")
+knitr::kable(pairwise_all %>% select(-df), digits = 3,
+             caption = "Interval-censored log-rank tests, pairwise (BH-adjusted within variable)")
+```
+
+### Multivariable models
+
+Semi-parametric proportional hazards models for interval-censored data (`icenReg::ic_sp`),
+adjusted for sex, age at amyloid onset (per 10 years, centred at 70) and cohort, with bootstrap
+standard errors (`r ic_sp_bs` resamples).
+
+```{r models}
+model_vars <- c("apoe4_status", "e4_count", "sex", "onset_age_10", "cohort")
+dd_cc <- dd %>% filter(if_all(all_of(model_vars), ~ !is.na(.x)))
+
+tidy_icsp <- function(fit, label) {
+  sp <- summary(fit)$summaryParameters   # Estimate, Exp(Est), Std.Error, z-value, p
+  est <- sp[, 1]; se <- sp[, 3]
+  data.frame(model = label, term = rownames(sp),
+             hr = exp(est), hr_lower = exp(est - 1.96 * se), hr_upper = exp(est + 1.96 * se),
+             p_value = sp[, ncol(sp)], row.names = NULL)
+}
+
+set.seed(20261023)
+m_status <- ic_sp(cbind(L, R) ~ apoe4_status + sex + onset_age_10 + cohort,
+                  data = dd_cc, model = "ph", bs_samples = ic_sp_bs)
+m_count  <- ic_sp(cbind(L, R) ~ e4_count + sex + onset_age_10 + cohort,
+                  data = dd_cc, model = "ph", bs_samples = ic_sp_bs)
+model_table <- bind_rows(tidy_icsp(m_status, "APOE e4 status"),
+                         tidy_icsp(m_count,  "APOE e4 count"))
+
+cat("Model sample: n =", nrow(dd_cc), "; events =", sum(dd_cc$event), "\n")
+write.csv(model_table, file.path(tab_dir, "multivariable_models_ic_sp.csv"), row.names = FALSE)
+knitr::kable(model_table, digits = 3,
+             caption = "Hazard ratios for dementia (95% CI), interval-censored PH model. onset_age_10 = per 10 years older at amyloid onset.")
+```
+
+## Sensitivity analyses
+
+### 1-2. Delayed-entry Kaplan-Meier and early-entry Turnbull
+
+- **KM, delayed entry (midpoint):** dementia placed at the interval midpoint; participants enter
+  the risk set at their first CDR visit after amyloid onset.
+- **Turnbull, early entry:** main method restricted to participants whose first CDR visit was
+  within `r early_entry_max` years of amyloid onset.
+
+Agreement with the main Turnbull estimate indicates that neither interval handling nor delayed
+entry drives the results. If the main estimate lies below the delayed-entry KM at short
+durations, the difference most likely reflects left truncation.
+
+```{r sensitivity methods, out.width="75%", fig.align='center'}
+dd_early <- dd %>% filter(entry <= early_entry_max)
+cat("Early-entry subset: n =", nrow(dd_early), "; events =", sum(dd_early$event), "\n")
+
+method_labels <- c(tb       = "Turnbull, all participants (main)",
+                   km       = "KM, delayed entry (midpoint)",
+                   tb_early = paste0("Turnbull, first CDR visit \u2264 ", early_entry_max, " y after onset"))
+
+fit_methods <- function(g = NULL) {
+  pick <- function(d) if (is.null(g)) d else d %>% filter(!is.na(.data[[g]]))
+  list(tb       = fit_curve(pick(dd),       g, "turnbull"),
+       km       = fit_curve(pick(dd),       g, "km"),
+       tb_early = fit_curve(pick(dd_early), g, "turnbull"))
+}
+
+## overall overlay
+sens_fits_overall <- fit_methods()
+curves <- bind_rows(Map(function(f, nm) tidy_survfit(f, type = "risk") %>% mutate(method = method_labels[[nm]]),
+                        sens_fits_overall, names(sens_fits_overall))) %>%
+  mutate(method = factor(method, levels = unname(method_labels)))
+
+p_compare <- ggplot(curves, aes(x = time, y = estimate, colour = method, fill = method, linetype = method)) +
+  stat_stepribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.15, colour = NA) +
+  geom_step(linewidth = 1) +
+  scale_x_continuous(breaks = seq(0, 50, by = 5)) +
+  scale_y_continuous(labels = scales::percent) +
+  coord_cartesian(xlim = c(0, x_max), ylim = c(0, 1)) +
+  scale_colour_manual(values = pal_col[1:3]) +
+  scale_fill_manual(values = pal_col[1:3]) +
+  scale_linetype_manual(values = pal_lty[1:3]) +
+  labs(x = x_lab, y = y_lab) +
+  theme_bw() +
+  theme(
+    legend.position   = c(.35, .85),
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title      = element_blank(),
+    legend.text       = element_text(size = 11),
+    legend.key.width  = unit(1.5, "cm"),
+    axis.title        = element_text(size = 16),
+    axis.text         = element_text(size = 13),
+    panel.grid.minor  = element_blank()
+  )
+p_compare
+
+tiff(file.path(out_dir, "dementia_risk_overall_sensitivity_methods.tiff"),
+     units = "in", width = 6.5, height = 5, res = 600)
+print(p_compare)
+dev.off()
+
+## tables: overall and by APOE e4 status
+## combine into one unnamed list of data frames: bind_rows() would otherwise treat
+## each separate named list as a single data frame with nested columns
+sens_methods <- bind_rows(unname(c(
+  Map(function(f, nm) cum_risk_table(f, "Overall") %>% mutate(method = method_labels[[nm]], .before = 1),
+      sens_fits_overall, names(sens_fits_overall)),
+  Map(function(f, nm) cum_risk_table(f, "APOE e4 status") %>% mutate(method = method_labels[[nm]], .before = 1),
+      fit_methods("apoe4_status"), names(method_labels))
+)))
+sens_methods_wide <- sens_methods %>%
+  mutate(cell = fmt_pct_ci(risk, lower, upper), col = paste0(years, " years")) %>%
+  select(variable, group, method, col, cell) %>%
+  pivot_wider(names_from = col, values_from = cell) %>%
+  arrange(variable, group)
+
+write.csv(sens_methods, file.path(tab_dir, "sensitivity_methods_long.csv"), row.names = FALSE)
+knitr::kable(sens_methods_wide,
+             caption = "Cumulative incidence of dementia (95% CI): main Turnbull vs sensitivity estimates. '-' = beyond follow-up.")
+```
+
+### 1b. Cox models with delayed entry
+
+Cox proportional hazards models on the delayed-entry, midpoint data, stratified by cohort
+(separate baseline hazards for cohort differences in CDR ascertainment), with the corresponding
+score (log-rank) tests and a proportional-hazards check.
+
+```{r sensitivity cox}
+tidy_cox <- function(fit, label) {
+  s  <- summary(fit)$coefficients
+  ci <- exp(confint(fit))
+  data.frame(model = label, term = rownames(s),
+             hr = exp(s[, "coef"]), hr_lower = ci[, 1], hr_upper = ci[, 2],
+             p_value = s[, "Pr(>|z|)"], row.names = NULL)
+}
+
+c_status <- coxph(Surv(entry, exit, event) ~ apoe4_status + sex + onset_age_10 + strata(cohort), data = dd_cc)
+c_count  <- coxph(Surv(entry, exit, event) ~ e4_count + sex + onset_age_10 + strata(cohort), data = dd_cc)
+cox_table <- bind_rows(tidy_cox(c_status, "APOE e4 status"),
+                       tidy_cox(c_count,  "APOE e4 count"))
+
+zph <- bind_rows(lapply(list(`APOE e4 status` = c_status, `APOE e4 count` = c_count), function(m) {
+  z <- cox.zph(m)$table
+  data.frame(term = rownames(z), chisq = z[, "chisq"], df = z[, "df"], p_value = z[, "p"], row.names = NULL)
+}), .id = "model")
+
+## unadjusted delayed-entry score (log-rank) tests by group
+cox_group_tests <- bind_rows(Map(function(g, lab) {
+  d <- dd %>% filter(!is.na(.data[[g]]))
+  d[[g]] <- droplevels(factor(d[[g]]))
+  sc <- tryCatch(summary(coxph(make_formula(as.name(g), "km"), data = d))$sctest,
+                 error = function(e) c(test = NA, df = NA, pvalue = NA))
+  data.frame(variable = lab, n = nrow(d), events = sum(d$event),
+             chisq = unname(sc["test"]), df = unname(sc["df"]), p_value = unname(sc["pvalue"]))
+}, names(group_vars), group_vars))
+
+write.csv(cox_table,       file.path(tab_dir, "sensitivity_cox_models.csv"), row.names = FALSE)
+write.csv(zph,             file.path(tab_dir, "sensitivity_cox_ph_check.csv"), row.names = FALSE)
+write.csv(cox_group_tests, file.path(tab_dir, "sensitivity_cox_group_tests.csv"), row.names = FALSE)
+
+knitr::kable(cox_table, digits = 3,
+             caption = "Hazard ratios for dementia (95% CI), Cox PH with delayed entry, stratified by cohort")
+knitr::kable(zph, digits = 3, caption = "Proportional hazards check (cox.zph); small p suggests non-proportional hazards")
+knitr::kable(cox_group_tests, digits = 3, caption = "Delayed-entry score (log-rank) tests by group")
+```
+
+### 3. Uncertainty in the time origin
+
+The main Turnbull analysis is repeated with the lower and upper bounds of each participant's
+EAOA 95% CI as the time origin. The lower bound (earliest plausible onset) lengthens every
+amyloid duration; the upper bound shortens it.
+
+```{r sensitivity onset}
+origins <- c(`EAOA point estimate`  = onset_col,
+             `EAOA lower 95% bound` = onset_lower_col,
+             `EAOA upper 95% bound` = onset_upper_col)
+origins <- origins[origins %in% names(part)]
+
+if (length(origins) > 1) {
+  sens_onset <- bind_rows(Map(function(col, lab) {
+    d <- build_dementia_data(col) %>% filter(is.na(exclusion))
+    bind_rows(
+      cum_risk_table(fit_curve(d), "Overall"),
+      cum_risk_table(fit_curve(d %>% filter(!is.na(apoe4_status)), "apoe4_status"), "APOE e4 status")
+    ) %>%
+      mutate(origin = lab, n_sample = nrow(d), events_sample = sum(d$event), .before = 1)
+  }, origins, names(origins)))
+
+  sens_onset_wide <- sens_onset %>%
+    mutate(cell = fmt_pct_ci(risk, lower, upper), col = paste0(years, " years")) %>%
+    select(origin, n_sample, events_sample, variable, group, col, cell) %>%
+    pivot_wider(names_from = col, values_from = cell)
+
+  write.csv(sens_onset, file.path(tab_dir, "sensitivity_onset_origin_long.csv"), row.names = FALSE)
+  knitr::kable(sens_onset_wide,
+               caption = "Cumulative incidence of dementia (95% CI; Turnbull) using different EAOA time origins")
+} else {
+  cat("Skipped: EAOA CI bound columns (", onset_lower_col, ",", onset_upper_col, ") not found.\n")
+}
+```

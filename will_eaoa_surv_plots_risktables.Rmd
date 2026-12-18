@@ -1,0 +1,516 @@
+---
+title: "Pooled EAOA Survival Analyses: Figures 5 and 6 with risk tables"
+author: "Hailey Bruzzone"
+date: "2026-06-15"
+output:
+  html_document:
+    df_print: paged
+---
+
+## Survival Analyses Corresponding to EAOA Bootstrap Estimates 
+
+Here we aim to incorporate the bootstrapped CIs into downstream inferential analyses.  We do so by using common survival techniques which are able to account to left truncation, interval censoring, and right censoring.  All of these mechanisms will be crucial to account for in our analyses.  
+
+In standard survival analyses which are concern with right censored (unobserved) events, we generally encode `start_time` as the age of enrollment and `end_time` as either an exact observed event time or the time of censoring (either due to study termination, dropout, of LTFU).  In interval-censored scenarios which are common in observational study designs, `start_time` is generally encoded as the last observed age where the outcome of interest was absent and `end_time` is encoded as the first observed age where the outcomes of interest was present. 
+
+Here we leverage the CIs surrounding estimated amyloid onset age (EAOA) as our event window in an interval-censored setting.  The lower bound of the CIs represent the earliest onset age with 95% confidence, used as our `start_time` while the upper bound represents the latest onset age with 95% confidence, used as our `end_time`.  However, we do not use the point estimates or CIs to extrapolate beyond the observed data.  That it, for cases who are right censored (i.e., <20CL by last appointment) we still consider them to have unobserved event times even though there exists a SILA-estimated EAOA and 95% CI beyond the last observed A- age.  `event` is encoded as 1 if the participant was observed A+ ($\geq 20$ CL) by last appointment and 0 else.  
+
+```{r new,echo=FALSE}
+## =============================================================================
+## Amyloid Positivity Timing: Extended Survival Analysis
+## =============================================================================
+## Builds on existing pipeline. Adds:
+##   1. Diagnostics on bootstrap interval widths (informative censoring check)
+##   2. Age-at-entry covariate
+##   3. Primary multivariable AFT model with APOE4 x sex interaction
+##   . Influence diagnostics
+##   7. Pairwise log-rank test helper function
+## =============================================================================
+
+library(survival)
+library(ggsurvfit)
+library(icenReg)
+library(interval)
+library(dplyr)
+library(ggplot2)
+library(dunn.test)
+
+
+
+dat <- read.csv("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data/wcwm_pooled_survival_dataset_ADI_CDR.csv") %>%
+  select(-last_global_cdr, -last_cdr_age_diff)
+
+cdr_dat <- read.csv("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data/wcwm_pooled_survival_dataset_ADI_CDR.csv")
+```
+
+Quick version for the AFT models: data loading and cleaning are copied unchanged from `will_eaoa_surv_AFT.Rmd`. The CDR plots, interval-width diagnostics, log-rank tests, Turnbull figures, risk tables and plasma scenarios are left out. Run the full script for those.
+
+```{r cdr filter, echo=FALSE}
+## From chunk "cdr bias check" in the full script (plots omitted): keep the
+## last CDR only if within 2 years of the last scan
+cdr_dat <- cdr_dat %>% filter(abs(last_cdr_age_diff)<2) # 63 obs dropped 
+```
+Because covariate effects are of interest to downstream analyses and the particular relationship between risk of becoming A+ and demographic / genetic variables is our primary concern, we look at multiple covariates as potential predictors.  These include: 
+
+- Sex: categorical
+- APOE genotype: categorical
+- APOE-e4 count: categorical
+- APOE-e4 Positivity: binary
+
+Among these predictors there are 55 (1.5%) missing APOE genotype and 1 (0.02%) missing sex.  We also consider age of enrollment as a primary predictor to try and better disentangle aging effects from biomarker-related timing effects. 
+
+ 
+
+
+```{r clean data}
+## -----------------------------------------------------------------------
+## 0. Data prep
+## -----------------------------------------------------------------------
+surv.dat <- dat %>%
+  group_by(participant_id) %>%
+  mutate(
+    start_time = ifelse(amy_status_last == "positive", boot_lower_estaget0, last_age),
+    end_time   = ifelse(amy_status_last == "positive", boot_upper_estaget0, Inf),
+    event      = ifelse(amy_status_last == "positive", 1, 0),
+    tracer = factor(tracer,levels=c("FBP", "PiB","FBB","NAV4694")),
+    cohort = factor(cohort,levels=c("ADNI","OASIS","WISC")),
+    ## interval width, for diagnostics below (Inf for right-censored -> NA)
+    interval_width = ifelse(is.finite(end_time), end_time - start_time, NA_real_)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    sex           = factor(sex, levels = c("Male", "Female")),
+    apoe4_status  = factor(apoe4_status, levels = c("noncarrier", "carrier")),
+    sex_apoe4_status = factor(paste0(sex,".",apoe4_status), levels = c("Male.noncarrier","Male.carrier","Female.noncarrier","Female.carrier")),
+    apoe_geno     = factor(apoe_geno, levels = c("e3e3","e4e4","e3e4","e2e4","e2e3","e2e2")),
+    ## e4 count is derived from the cleaned genotype so that missing or unrecognised
+    ## genotypes are NA (previously a blank genotype failed grepl("e4") and was coded 0)
+    e4_count = factor(case_when(
+      is.na(apoe_geno)                   ~ NA_real_,
+      apoe_geno == "e4e4"                ~ 2,
+      apoe_geno %in% c("e3e4", "e2e4")   ~ 1,
+      TRUE                               ~ 0
+    ), levels = c(0, 1, 2))
+  ) %>% 
+    left_join(cdr_dat %>% distinct(participant_id,last_global_cdr,last_cdr_age_diff),
+              by="participant_id",
+              relationship="one-to-one")
+
+## -----------------------------------------------------------------------
+## Check: APOE e4 coding. Missing / unrecognised genotypes must be NA in
+## e4_count, not counted as non-carriers (0).
+## -----------------------------------------------------------------------
+apoe_raw <- dat$apoe_geno[match(surv.dat$participant_id, dat$participant_id)]
+e4_count_old <- ifelse(apoe_raw == "e4e4", 2, ifelse(!grepl("e4", apoe_raw), 0, 1))
+
+## raw genotype values vs new e4 count (all participants)
+table(raw_genotype = apoe_raw, e4_count = surv.dat$e4_count, useNA = "ifany")
+
+## participants whose e4 count changed with the fix, overall and among final CDR = 0
+e4_recoded <- is.na(surv.dat$e4_count) & !is.na(e4_count_old)
+cat("Recoded from a non-missing e4 count to NA:", sum(e4_recoded),
+    "overall;", sum(e4_recoded & surv.dat$last_global_cdr %in% 0), "with final CDR = 0\n")
+table(old_e4_count = e4_count_old[e4_recoded],
+      final_cdr0 = surv.dat$last_global_cdr[e4_recoded] %in% 0, useNA = "ifany")
+
+## e4 count should agree with the source carrier variable
+table(apoe4_status = surv.dat$apoe4_status, e4_count = surv.dat$e4_count, useNA = "ifany")
+```
+
+```{r survival fits, echo=FALSE}
+## Turnbull fits for Figures 5 and 6, copied from chunk "survival" in the full script
+cohort_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ cohort,
+                            data=surv.dat)
+
+cohort_cdr0_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ cohort,
+                               data=surv.dat[which(surv.dat$last_global_cdr == 0),])
+
+sex_apoe_cdr0_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ sex_apoe4_status,
+                                 data=surv.dat[which(surv.dat$last_global_cdr == 0 &
+                                                  !is.na(surv.dat$apoe_geno) &
+                                                  surv.dat$apoe_geno != ""), ])
+
+apoe_cdr0_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ apoe_geno,
+                            data=surv.dat[which(surv.dat$last_global_cdr == 0 &
+                                                  !is.na(surv.dat$apoe_geno) &
+                                                  surv.dat$apoe_geno != ""), ])
+
+e4_count_cdr0_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ e4_count,
+                            data=surv.dat[which(surv.dat$last_global_cdr == 0 &
+                                                  !is.na(surv.dat$apoe_geno) &
+                                                  surv.dat$apoe_geno != ""), ])
+```
+
+### Figure 5: cumulative risk of A+ by cohort
+
+```{r fig5, echo=FALSE, out.width="75%", fig.align='center'}
+## Copied from the full script (exported figure blocks only)
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/cohort_risk.tiff", units="in", width=6.5, height=5, res=600)
+fig5a_cohort <- ggsurvfit(cohort_survfit,
+          type = "risk",
+          linetype_aes = TRUE,        # map linetype to strata
+          linewidth = 1) +    
+  add_confidence_interval() +
+  #add_risktable() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Cumulative risk of A+",
+    title = "By Cohort"
+  ) +
+  scale_color_manual(labels = c("ADNI","OASIS","WISC"), values = c("#0072B2", "#D55E00","#009E73")) +
+  scale_linetype_manual(labels = c("ADNI", "OASIS", "WISC"),values = c("solid", "dashed", "dotdash")) +
+  scale_fill_manual(labels = c("ADNI","OASIS","WISC"), values = c("#0072B2", "#D55E00","#009E73")) +
+  coord_cartesian(xlim = c(35,max(surv.dat[surv.dat$end_time!=Inf,]$end_time)), ylim = c(0,1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.15, .75),   # adjust as needed
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank(),
+    legend.text =  element_text(size = 14),
+    legend.key.width = unit(1.5, "cm"),       # wider keys so dash patterns show in the legend
+    axis.title = element_text(size = 16),     # axis labels ("Age (Years)", etc.)
+    axis.text = element_text(size = 13),      # tick labels
+     plot.title = element_text(size=18, face = "bold"),
+    panel.grid.minor = element_blank()
+  ) 
+print(fig5a_cohort)
+dev.off()
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/cohort_cd0_risk.tiff", units="in", width=6.5, height=5, res=600)
+fig5b_cohort_cdr0 <- ggsurvfit(cohort_cdr0_survfit,
+          type = "risk",
+          linetype_aes = TRUE,
+          linewidth = 1) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Cumulative risk of A+",
+    title = "By Cohort - Unimpaired Participants Only"
+  ) +
+  scale_color_manual(labels = c("ADNI", "OASIS", "WISC"),
+                     values = c("#0072B2", "#D55E00", "#009E73")) +
+  scale_linetype_manual(labels = c("ADNI", "OASIS", "WISC"),
+                        values = c("solid", "dashed", "dotdash")) +
+  scale_fill_manual(labels = c("ADNI", "OASIS", "WISC"),
+                    values = c("#0072B2", "#D55E00", "#009E73")) +
+  coord_cartesian(xlim = c(35, max(surv.dat[surv.dat$end_time != Inf, ]$end_time)),
+                  ylim = c(0, 1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.15, .75),
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 14),
+    legend.key.width = unit(1.5, "cm"),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 13),
+    plot.title = element_text(size=18, face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+print(fig5b_cohort_cdr0)
+dev.off()
+```
+
+### Figure 6: cumulative risk of A+ by sex x e4 status, genotype and e4 count (CDR = 0)
+
+```{r fig6, echo=FALSE, out.width="75%", fig.align='center'}
+## Copied from the full script (palettes and exported figure blocks only)
+apoe_breaks <- c("apoe_geno=e2e2", "apoe_geno=e2e3", "apoe_geno=e3e3",
+                 "apoe_geno=e2e4", "apoe_geno=e3e4", "apoe_geno=e4e4")
+apoe_labels <- c("e2e2", "e2e3", "e3e3", "e2e4", "e3e4", "e4e4")
+apoe_colors <- setNames(c("hotpink", "orange2", "red2", "purple4", "green4", "steelblue"),
+                        apoe_breaks)
+apoe_linetypes <- setNames(c("solid", "dashed", "dotted", "dotdash", "longdash", "twodash"),
+                           apoe_breaks)
+library(ggtext)
+
+sex_apoe_breaks <- c("sex_apoe4_status=Male.noncarrier", "sex_apoe4_status=Male.carrier",
+                     "sex_apoe4_status=Female.noncarrier","sex_apoe4_status=Female.carrier")
+sex_apoe_labels <- c("Male, Non-carrier", "Male, Carrier", "Female, Non-carrier", "Female, Carrier")
+sex_apoe_colors <- setNames(c("hotpink", "orange2", "red2", "purple4"),
+                        sex_apoe_breaks)
+sex_apoe_linetypes <- setNames(c("solid", "dashed", "dotted", "dotdash"),
+                           sex_apoe_breaks)
+
+apoe_count_breaks <- c("e4_count=0", "e4_count=1","e4_count=2")
+apoe_count_labels <- c("Non-carrier", "Heterozygote", "Homozygote")
+apoe_count_colors <- setNames(c("hotpink", "orange2", "purple4"),
+                        apoe_count_breaks)
+apoe_count_linetypes <- setNames(c("solid", "dashed", "dotted"),
+                           apoe_count_breaks)
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/sex_apoe4_cdr0_risk.tiff", units="in", width=6.5, height=5, res=600)
+fig6a_sex_apoe4_cdr0 <- ggsurvfit(sex_apoe_cdr0_survfit,
+          type = "risk",
+          linetype_aes = TRUE,
+          linewidth = 1) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Cumulative risk of A+",
+    title = "By Sex and *APOE* e4 Status"
+  ) +
+  scale_color_manual(values = sex_apoe_colors, labels = sex_apoe_labels, breaks = sex_apoe_breaks) +
+  scale_linetype_manual(values = sex_apoe_linetypes, labels = sex_apoe_labels, breaks = sex_apoe_breaks) +
+  scale_fill_manual(values = sex_apoe_colors, labels = sex_apoe_labels, breaks = sex_apoe_breaks) +
+  coord_cartesian(xlim = c(35, max(surv.dat[surv.dat$end_time != Inf, ]$end_time)),
+                  ylim = c(0, 1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.25, .7),
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 14),
+    legend.key.width = unit(1.5, "cm"),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 13),
+    plot.title = element_markdown(size = 18, face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+print(fig6a_sex_apoe4_cdr0)
+dev.off()
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/apoe_cdr0_risk.tiff", units="in", width=6.5, height=5, res=600)
+fig6b_apoe_cdr0 <- ggsurvfit(apoe_cdr0_survfit,
+          type = "risk",
+          linetype_aes = TRUE,
+          linewidth = 1) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Cumulative risk of A+",
+    title = "By *APOE* Genotype"
+  ) +
+  scale_color_manual(values = apoe_colors, labels = apoe_labels, breaks = apoe_breaks) +
+  scale_linetype_manual(values = apoe_linetypes, labels = apoe_labels, breaks = apoe_breaks) +
+  scale_fill_manual(values = apoe_colors, labels = apoe_labels, breaks = apoe_breaks) +
+  coord_cartesian(xlim = c(35, max(surv.dat[surv.dat$end_time != Inf, ]$end_time)),
+                  ylim = c(0, 1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.15, .7),
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 14),
+    legend.key.width = unit(1.5, "cm"),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 13),
+    plot.title = element_markdown(size = 18, face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+print(fig6b_apoe_cdr0)
+dev.off()
+
+tiff("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival/apoe4_count_cdr0_risk.tiff", units="in", width=6.5, height=5, res=600)
+fig6c_e4_count_cdr0 <- ggsurvfit(e4_count_cdr0_survfit,
+          type = "risk",
+          linetype_aes = TRUE,
+          linewidth = 1) +
+  add_confidence_interval() +
+  scale_ggsurvfit() + 
+  labs(
+    x = "Age (Years)",
+    y = "Cumulative risk of A+",
+    title = "By *APOE* e4 Count"
+  ) +
+  scale_color_manual(values = apoe_count_colors, labels = apoe_count_labels, breaks = apoe_count_breaks) +
+  scale_linetype_manual(values = apoe_count_linetypes, labels = apoe_count_labels, breaks = apoe_count_breaks) +
+  scale_fill_manual(values = apoe_count_colors, labels = apoe_count_labels, breaks = apoe_count_breaks) +
+  coord_cartesian(xlim = c(35, max(surv.dat[surv.dat$end_time != Inf, ]$end_time)),
+                  ylim = c(0, 1)) +
+  theme_bw() +
+  theme(
+    legend.position = c(.25, .7),
+    legend.background = element_rect(fill = "white", color = "black"),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 14),
+    legend.key.width = unit(1.5, "cm"),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 13),
+    plot.title = element_markdown(size = 18, face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+print(fig6c_e4_count_cdr0)
+dev.off()
+```
+
+```{r output dirs, echo=FALSE}
+## as in chunk "apoe risk quantiles cdr0" in the full script
+surv_dir  <- "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival"
+q_tab_dir <- file.path(surv_dir, "tables")
+dir.create(q_tab_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+### Risk tables for Figures 5 and 6
+
+Risk tables for the cumulative risk curves in Figures 5 and 6 (Reviewer 1, point 7). Because EAOA is interval-censored, the number at risk at a given age is not uniquely defined. At each age *t* in the table:
+
+- **At risk:** participants not known to be A+ by *t* and still in the data after *t*: A- participants whose age at last scan is above *t*, and A+ participants whose onset interval (bootstrapped 95% CI of EAOA) starts after *t*.
+- **Cumulative A+** (in brackets): A+ participants whose onset interval ended by *t*.
+- A+ participants whose onset interval spans *t* are in neither count. They are exported in the CSV, together with the A- participants censored before *t*, so the four counts add up to the group size.
+
+As in the Turnbull analyses there is no left truncation, so at younger ages the number at risk includes participants who entered the study later.
+
+The figures are saved as `<figure>_risktable.tiff` next to the original figure files, which are unchanged.
+
+```{r risk tables, echo=FALSE, message=FALSE, warning=FALSE, out.width="75%", fig.align='center'}
+## =============================================================================
+## Risk tables for Figures 5 and 6 (Reviewer 1, point 7)
+## Requires: survfit objects (chunk "survival"); the figure objects fig5a_cohort,
+##           fig5b_cohort_cdr0, fig6a_sex_apoe4_cdr0, fig6b_apoe_cdr0 and
+##           fig6c_e4_count_cdr0 (named where each figure is exported); the
+##           colour/label vectors from the same chunks; surv_dir, q_tab_dir
+##           (chunk "output dirs")
+## =============================================================================
+library(patchwork)
+
+## Ages for the table columns. 10-year steps keep the counts legible at 6.5 in
+## wide; 5-year steps would need a smaller font or a wider figure.
+rt_times <- seq(40, 90, by = 10)
+
+## -----------------------------------------------------------------------
+## Counts at each age, using the same data and grouping as a survfit object
+## (data and grouping variable are read from the survfit call)
+## -----------------------------------------------------------------------
+interval_risk_counts <- function(fit, times, envir = parent.frame()) {
+  dat <- as.data.frame(eval(fit$call$data, envir = envir))
+  var <- all.vars(fit$call$formula[[3]])
+  stopifnot(length(var) == 1)
+  dat    <- dat[!is.na(dat[[var]]), , drop = FALSE]
+  strata <- paste0(var, "=", as.character(dat[[var]]))
+  aplus  <- is.finite(dat$end_time)
+
+  out <- expand.grid(time = times, strata = names(fit$strata),
+                     stringsAsFactors = FALSE)
+  for (i in seq_len(nrow(out))) {
+    g <- strata == out$strata[i]
+    t <- out$time[i]
+    out$n_total[i]    <- sum(g)
+    out$n_risk[i]     <- sum(g & dat$start_time > t)                          # A- seen after t, or A+ interval starts after t
+    out$n_aplus[i]    <- sum(g & aplus & dat$end_time <= t)                   # A+ interval ended by t
+    out$n_spanning[i] <- sum(g & aplus & dat$start_time <= t & dat$end_time > t)
+    out$n_censored[i] <- sum(g & !aplus & dat$start_time <= t)                # A- last scan at or before t
+  }
+  ## every participant is in exactly one category at each age
+  stopifnot(all(with(out, n_risk + n_aplus + n_spanning + n_censored == n_total)))
+  ## group sizes must match the survfit object
+  n_fit <- setNames(as.integer(fit$n), names(fit$strata))
+  n_tab <- tapply(out$n_total, out$strata, max)[names(n_fit)]
+  if (!isTRUE(all(n_tab == n_fit))) {
+    warning("Risk table group sizes differ from the survfit object: ", deparse(fit$call$data))
+  }
+  out
+}
+
+## x range of the main plot panel, so the table columns line up with its axis
+panel_x_range <- function(p) ggplot2::ggplot_build(p)$layout$panel_params[[1]]$x.range
+
+## -----------------------------------------------------------------------
+## Table plot: one row per group, "at risk (cumulative A+)" under each age
+## -----------------------------------------------------------------------
+risk_table_plot <- function(counts, labels, colors, x_range,
+                            title = "Number at risk (cumulative A+)") {
+  fmt <- function(x) formatC(x, big.mark = ",", format = "d")
+  counts$label <- paste0(fmt(counts$n_risk), " (", fmt(counts$n_aplus), ")")
+  lv <- levels(counts$strata)
+  ggplot(counts, aes(x = time, y = factor(strata, levels = rev(lv)),
+                     label = label, colour = strata)) +
+    geom_text(size = 4.2, show.legend = FALSE) +                 # ~12 pt
+    scale_y_discrete(labels = function(x) unname(labels[x])) +
+    scale_colour_manual(values = colors) +
+    coord_cartesian(xlim = x_range, ylim = c(0.5, length(lv) + 0.5),
+                    expand = FALSE, clip = "off") +
+    labs(x = NULL, y = NULL, title = title) +
+    theme_minimal(base_size = 12) +
+    theme(axis.text.x = element_blank(),
+          axis.text.y = element_text(size = 12, colour = "black"),
+          panel.grid = element_blank(),
+          plot.title = element_text(size = 12, face = "bold"),
+          plot.title.position = "plot",
+          plot.margin = margin(2, 5.5, 5.5, 5.5))
+}
+
+## -----------------------------------------------------------------------
+## Main plot + table. Rows follow the legend order (names of `labels`).
+## -----------------------------------------------------------------------
+add_interval_risktable <- function(p, fit, labels, colors, times = rt_times) {
+  counts <- interval_risk_counts(fit, times)
+  lv <- intersect(names(labels), unique(counts$strata))
+  if (length(lv) < length(unique(counts$strata))) {
+    warning("Some groups have no label and are left out of the risk table: ",
+            paste(setdiff(unique(counts$strata), lv), collapse = ", "))
+  }
+  counts <- counts[counts$strata %in% lv, ]
+  counts$strata <- factor(counts$strata, levels = lv)
+  ## x-axis ticks at the table ages, keeping the plot's own x expansion
+  ## (falls back to the plot unchanged if the scale can't be read)
+  p <- tryCatch(suppressMessages(
+         p + scale_x_continuous(breaks = times, expand = p$scales$get_scales("x")$expand)),
+       error = function(e) p)
+  ## Anchor the legend at the top-left corner of the panel. The table's group
+  ## labels widen the left margin and narrow the panel, so the original
+  ## centred legend positions can push a wide legend over the y-axis labels.
+  p <- p + theme(legend.position = c(0.02, 0.98), legend.justification = c(0, 1))
+  tab_height <- 0.4 + 0.3 * length(lv)          # inches
+  ## Let the main plot's y-axis title sit next to its tick labels. Without
+  ## this, patchwork lines the title up with the table's (longer) group labels,
+  ## leaving a gap. Panels stay aligned. Needs patchwork >= 1.2.0 (free(type =));
+  ## older versions keep the gap.
+  p_main <- p
+  if (exists("free", envir = asNamespace("patchwork")) &&
+      "type" %in% names(formals(patchwork::free))) {
+    p_main <- patchwork::free(p, type = "label", side = "l")
+  }
+  list(counts = counts,
+       height = 5 + tab_height,
+       plot   = patchwork::wrap_plots(p_main, risk_table_plot(counts, labels, colors, panel_x_range(p)),
+                                      ncol = 1, heights = c(5, tab_height)))
+}
+
+## -----------------------------------------------------------------------
+## Figures 5 and 6 (file names match the original exports)
+## -----------------------------------------------------------------------
+cohort_rt_labels <- setNames(c("ADNI", "OASIS", "WISC"),
+                             paste0("cohort=", c("ADNI", "OASIS", "WISC")))
+cohort_rt_colors <- setNames(c("#0072B2", "#D55E00", "#009E73"), names(cohort_rt_labels))
+
+rt_figs <- list(
+  cohort_risk           = list(p = fig5a_cohort,         fit = cohort_survfit,
+                               labels = cohort_rt_labels, colors = cohort_rt_colors),
+  cohort_cd0_risk       = list(p = fig5b_cohort_cdr0,    fit = cohort_cdr0_survfit,
+                               labels = cohort_rt_labels, colors = cohort_rt_colors),
+  sex_apoe4_cdr0_risk   = list(p = fig6a_sex_apoe4_cdr0, fit = sex_apoe_cdr0_survfit,
+                               labels = setNames(sex_apoe_labels, sex_apoe_breaks),
+                               colors = sex_apoe_colors),
+  apoe_cdr0_risk        = list(p = fig6b_apoe_cdr0,      fit = apoe_cdr0_survfit,
+                               labels = setNames(apoe_labels, apoe_breaks),
+                               colors = apoe_colors),
+  apoe4_count_cdr0_risk = list(p = fig6c_e4_count_cdr0,  fit = e4_count_cdr0_survfit,
+                               labels = setNames(apoe_count_labels, apoe_count_breaks),
+                               colors = apoe_count_colors)
+)
+
+rt_counts <- list()
+for (nm in names(rt_figs)) {
+  f  <- rt_figs[[nm]]
+  rt <- add_interval_risktable(f$p, f$fit, f$labels, f$colors)
+  rt_counts[[nm]] <- cbind(figure = nm, rt$counts,
+                           group = unname(f$labels[as.character(rt$counts$strata)]))
+  tiff(file.path(surv_dir, paste0(nm, "_risktable.tiff")),
+       units = "in", width = 6.5, height = rt$height, res = 600)
+  print(rt$plot)
+  dev.off()
+  print(rt$plot)
+}
+
+rt_counts <- do.call(rbind, rt_counts)
+rownames(rt_counts) <- NULL
+rt_counts <- rt_counts[, c("figure", "group", "strata", "time", "n_total",
+                           "n_risk", "n_aplus", "n_spanning", "n_censored")]
+write.csv(rt_counts, file.path(q_tab_dir, "risk_tables_fig5_fig6.csv"), row.names = FALSE)
+```
+

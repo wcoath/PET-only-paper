@@ -1,0 +1,931 @@
+---
+title: "Pooled EAOA Survival Analyses: AFT models only"
+author: "Hailey Bruzzone"
+date: "2026-06-15"
+output:
+  html_document:
+    df_print: paged
+---
+
+## Survival Analyses Corresponding to EAOA Bootstrap Estimates 
+
+Here we aim to incorporate the bootstrapped CIs into downstream inferential analyses.  We do so by using common survival techniques which are able to account to left truncation, interval censoring, and right censoring.  All of these mechanisms will be crucial to account for in our analyses.  
+
+In standard survival analyses which are concern with right censored (unobserved) events, we generally encode `start_time` as the age of enrollment and `end_time` as either an exact observed event time or the time of censoring (either due to study termination, dropout, of LTFU).  In interval-censored scenarios which are common in observational study designs, `start_time` is generally encoded as the last observed age where the outcome of interest was absent and `end_time` is encoded as the first observed age where the outcomes of interest was present. 
+
+Here we leverage the CIs surrounding estimated amyloid onset age (EAOA) as our event window in an interval-censored setting.  The lower bound of the CIs represent the earliest onset age with 95% confidence, used as our `start_time` while the upper bound represents the latest onset age with 95% confidence, used as our `end_time`.  However, we do not use the point estimates or CIs to extrapolate beyond the observed data.  That it, for cases who are right censored (i.e., <20CL by last appointment) we still consider them to have unobserved event times even though there exists a SILA-estimated EAOA and 95% CI beyond the last observed A- age.  `event` is encoded as 1 if the participant was observed A+ ($\geq 20$ CL) by last appointment and 0 else.  
+
+```{r new,echo=FALSE}
+## =============================================================================
+## Amyloid Positivity Timing: Extended Survival Analysis
+## =============================================================================
+## Builds on existing pipeline. Adds:
+##   1. Diagnostics on bootstrap interval widths (informative censoring check)
+##   2. Age-at-entry covariate
+##   3. Primary multivariable AFT model with APOE4 x sex interaction
+##   . Influence diagnostics
+##   7. Pairwise log-rank test helper function
+## =============================================================================
+
+library(survival)
+library(ggsurvfit)
+library(icenReg)
+library(interval)
+library(dplyr)
+library(ggplot2)
+library(dunn.test)
+
+
+
+dat <- read.csv("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data/wcwm_pooled_survival_dataset_ADI_CDR.csv") %>%
+  select(-last_global_cdr, -last_cdr_age_diff)
+
+cdr_dat <- read.csv("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data/wcwm_pooled_survival_dataset_ADI_CDR.csv")
+```
+
+Quick version for the AFT models: data loading and cleaning are copied unchanged from `will_eaoa_surv_AFT.Rmd`. The CDR plots, interval-width diagnostics, log-rank tests, Turnbull figures, risk tables and plasma scenarios are left out. Run the full script for those.
+
+```{r cdr filter, echo=FALSE}
+## From chunk "cdr bias check" in the full script (plots omitted): keep the
+## last CDR only if within 2 years of the last scan
+cdr_dat <- cdr_dat %>% filter(abs(last_cdr_age_diff)<2) # 63 obs dropped 
+```
+Because covariate effects are of interest to downstream analyses and the particular relationship between risk of becoming A+ and demographic / genetic variables is our primary concern, we look at multiple covariates as potential predictors.  These include: 
+
+- Sex: categorical
+- APOE genotype: categorical
+- APOE-e4 count: categorical
+- APOE-e4 Positivity: binary
+
+Among these predictors there are 55 (1.5%) missing APOE genotype and 1 (0.02%) missing sex.  We also consider age of enrollment as a primary predictor to try and better disentangle aging effects from biomarker-related timing effects. 
+
+ 
+
+
+```{r clean data}
+## -----------------------------------------------------------------------
+## 0. Data prep
+## -----------------------------------------------------------------------
+surv.dat <- dat %>%
+  group_by(participant_id) %>%
+  mutate(
+    start_time = ifelse(amy_status_last == "positive", boot_lower_estaget0, last_age),
+    end_time   = ifelse(amy_status_last == "positive", boot_upper_estaget0, Inf),
+    event      = ifelse(amy_status_last == "positive", 1, 0),
+    tracer = factor(tracer,levels=c("FBP", "PiB","FBB","NAV4694")),
+    cohort = factor(cohort,levels=c("ADNI","OASIS","WISC")),
+    ## interval width, for diagnostics below (Inf for right-censored -> NA)
+    interval_width = ifelse(is.finite(end_time), end_time - start_time, NA_real_)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    sex           = factor(sex, levels = c("Male", "Female")),
+    apoe4_status  = factor(apoe4_status, levels = c("noncarrier", "carrier")),
+    sex_apoe4_status = factor(paste0(sex,".",apoe4_status), levels = c("Male.noncarrier","Male.carrier","Female.noncarrier","Female.carrier")),
+    apoe_geno     = factor(apoe_geno, levels = c("e3e3","e4e4","e3e4","e2e4","e2e3","e2e2")),
+    ## e4 count is derived from the cleaned genotype so that missing or unrecognised
+    ## genotypes are NA (previously a blank genotype failed grepl("e4") and was coded 0)
+    e4_count = factor(case_when(
+      is.na(apoe_geno)                   ~ NA_real_,
+      apoe_geno == "e4e4"                ~ 2,
+      apoe_geno %in% c("e3e4", "e2e4")   ~ 1,
+      TRUE                               ~ 0
+    ), levels = c(0, 1, 2))
+  ) %>% 
+    left_join(cdr_dat %>% distinct(participant_id,last_global_cdr,last_cdr_age_diff),
+              by="participant_id",
+              relationship="one-to-one")
+
+## -----------------------------------------------------------------------
+## Check: APOE e4 coding. Missing / unrecognised genotypes must be NA in
+## e4_count, not counted as non-carriers (0).
+## -----------------------------------------------------------------------
+apoe_raw <- dat$apoe_geno[match(surv.dat$participant_id, dat$participant_id)]
+e4_count_old <- ifelse(apoe_raw == "e4e4", 2, ifelse(!grepl("e4", apoe_raw), 0, 1))
+
+## raw genotype values vs new e4 count (all participants)
+table(raw_genotype = apoe_raw, e4_count = surv.dat$e4_count, useNA = "ifany")
+
+## participants whose e4 count changed with the fix, overall and among final CDR = 0
+e4_recoded <- is.na(surv.dat$e4_count) & !is.na(e4_count_old)
+cat("Recoded from a non-missing e4 count to NA:", sum(e4_recoded),
+    "overall;", sum(e4_recoded & surv.dat$last_global_cdr %in% 0), "with final CDR = 0\n")
+table(old_e4_count = e4_count_old[e4_recoded],
+      final_cdr0 = surv.dat$last_global_cdr[e4_recoded] %in% 0, useNA = "ifany")
+
+## e4 count should agree with the source carrier variable
+table(apoe4_status = surv.dat$apoe4_status, e4_count = surv.dat$e4_count, useNA = "ifany")
+```
+
+```{r aft dependencies, echo=FALSE}
+## Objects the AFT section uses from other chunks of the full script
+
+## Output folders (from chunk "apoe risk quantiles cdr0")
+surv_dir  <- "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/survival"
+q_tab_dir <- file.path(surv_dir, "tables")
+dir.create(q_tab_dir, recursive = TRUE, showWarnings = FALSE)
+
+## Turnbull curve by sex in last CDR = 0 (from chunk "survival")
+sex_cdr0_survfit <- survfit(Surv(start_time,end_time,type="interval2") ~ sex,
+                            data=surv.dat[which(surv.dat$last_global_cdr == 0 &
+                                                  !is.na(surv.dat$sex) &
+                                                  surv.dat$sex != ""), ])
+
+## Pairwise log-rank helper (from chunk "logrank"); only used if
+## run_logrank_check is TRUE in chunk "aft sex check"
+pairwise_ictest <- function(data, group_var, time_start = "start_time",
+                              time_end = "end_time", event_var = "event",
+                              adjust = "BH") {
+  data[[group_var]] <- factor(data[[group_var]])
+  levels_vec <- levels(droplevels(data[[group_var]]))
+  pairs <- combn(levels_vec, 2, simplify = FALSE)
+
+  results <- lapply(pairs, function(p) {
+    sub <- data[data[[group_var]] %in% p, ]
+    sub[[group_var]] <- factor(sub[[group_var]], levels = p)
+
+    ## participants and observed A+ events (event == 1) per group
+    n_grp      <- function(g) sum(sub[[group_var]] == g)
+    events_grp <- function(g) sum(sub[[event_var]][sub[[group_var]] == g] == 1, na.rm = TRUE)
+    counts <- data.frame(
+      comparison = paste(p[1], "vs", p[2]),
+      group1  = p[1], n1 = n_grp(p[1]), events1 = events_grp(p[1]),
+      group2  = p[2], n2 = n_grp(p[2]), events2 = events_grp(p[2]),
+      stringsAsFactors = FALSE
+    )
+
+    fmla <- as.formula(paste0("Surv(", time_start, ",", time_end,
+                                ",type='interval2') ~ ", group_var))
+    test <- tryCatch(ictest(fmla, data = sub), error = function(e) NULL)
+
+    if (is.null(test)) {
+      return(cbind(counts, statistic = NA, p_raw = NA))
+    }
+
+    cbind(counts,
+          statistic = unname(test$statistic),
+          p_raw = test$p.value)
+  })
+
+  out <- do.call(rbind, results)
+  out$p_adj <- p.adjust(out$p_raw, method = adjust)
+  out[order(out$p_adj), ]
+}
+```
+
+## Accelerated Failure Time (AFT) Models
+
+These models are supporting analyses for the response to reviewers. They give model-based effect sizes with SEs and likelihood ratio tests (Reviewer 1, point 8; C-statistics are not reported, author decision 11 Dec), and the sex effect within *APOE* e4 carriers and non-carriers with 95% CIs (Reviewer 2, point 7). The Turnbull curves and log-rank tests above remain the primary analyses.
+
+The outcome is the same interval-censored onset age used above. For participants A+ at their last scan, [`start_time`, `end_time`] is the bootstrapped 95% CI of EAOA. Participants A- at their last scan are right-censored at that age (`end_time = Inf`). Models are fitted with `icenReg::ic_par(model = "aft")`. Coefficients are reported as time ratios (TR): the factor by which onset age is multiplied relative to the reference group (TR < 1 = earlier onset). Under an AFT model, a TR translates into years at a given reference age as reference age x (TR - 1).
+
+- **Model 1 (full sample with a CDR within 2 years of the last scan):** 1a cohort + cognitive status (impaired vs unimpaired: last global CDR ≥ 0.5 vs 0); 1b adds a cohort x impairment interaction. An unadjusted cohort model in the same participants shows how much of the crude cohort difference is accounted for by impairment; the change reflects the cohorts' different clinical composition, not mediation. Cognitive status is partly a consequence of earlier onset (longer A+ duration by the last scan). So this adjustment, like the restriction to CDR = 0, accounts for the cohorts' recruitment by clinical status. It is not an adjustment for a confounder, and the CDR time ratios themselves should not be interpreted as effects on onset.
+- **Model 2 (last CDR = 0, with APOE):** 2a e4 carrier status + sex; 2b adds the carrier x sex interaction; 2b (nested) gives the sex effect within non-carriers and within carriers directly; 2c adds cohort to 2a. Sex-only models in this subset and in all CDR = 0 participants check the overall vs within-carrier sex pattern.
+- **Tracer model (optional):** tracer + cognitive status, excluding NAV4694. Fitted separately from cohort because tracer and cohort are confounded.
+
+*APOE* enters every model as e4 carrier vs non-carrier (`apoe4_status`). Comments starting `CHECK:` in the code flag choices or assumptions to confirm.
+
+```{r aft data, echo=FALSE, message=FALSE, warning=FALSE}
+## =============================================================================
+## AFT models: analysis data sets
+## Requires: surv.dat (chunk "clean data"); q_tab_dir, surv_dir
+##           (chunk "aft dependencies")
+## =============================================================================
+
+## Cognitive status at the last scan. last_global_cdr is NA when the last CDR
+## was 2 or more years from the last scan (filter in chunk "cdr bias check")
+## or when no CDR is available.
+## cdr_grp: unimpaired (CDR 0) vs impaired (CDR >= 0.5), author decision
+##   10 Dec, because CDR 1+ is sparse outside ADNI (a three-level version and
+##   Model 1c, + sex + e4 carrier, were removed 10 Dec; not reported).
+aft_dat <- surv.dat %>%
+  mutate(
+    cdr_grp = factor(case_when(
+      last_global_cdr == 0   ~ "0",
+      last_global_cdr >= 0.5 ~ "0.5+"
+    ), levels = c("0", "0.5+"))
+  )
+
+## Participants without a usable CDR are excluded from Model 1
+## (105 expected, matching the R2.2 check)
+cat("Participants without a CDR within 2 years of their last scan:",
+    sum(is.na(aft_dat$cdr_grp)), "of", nrow(aft_dat), "\n")
+table(cohort = aft_dat$cohort, cdr_grp = aft_dat$cdr_grp, useNA = "ifany")
+table(cdr_grp = aft_dat$cdr_grp, event = aft_dat$event, useNA = "ifany")
+
+## Model data sets (complete cases for each model's covariates)
+dat_m1     <- aft_dat %>% filter(!is.na(cdr_grp)) %>% droplevels()
+dat_tracer <- dat_m1  %>% filter(tracer != "NAV4694") %>% droplevels()
+dat_cu     <- aft_dat %>% filter(cdr_grp == "0", !is.na(sex)) %>% droplevels()
+dat_m2     <- dat_cu  %>% filter(!is.na(apoe4_status)) %>% droplevels()
+
+## CHECK: the models use apoe4_status (source carrier variable). The Turnbull
+## APOE analyses select on genotype (apoe_geno), so confirm the two agree and
+## that no one has a carrier status but no genotype (the manuscript's CDR = 0
+## with APOE sample is n = 2,077).
+table(e4_count = dat_m2$e4_count, apoe4_status = dat_m2$apoe4_status, useNA = "ifany")
+cat("CDR = 0 with carrier status but no APOE genotype:", sum(is.na(dat_m2$e4_count)), "\n")
+if (isTRUE(any((dat_m2$e4_count != "0") != (dat_m2$apoe4_status == "carrier"), na.rm = TRUE))) {
+  warning("e4_count and apoe4_status disagree for some participants in dat_m2")
+}
+
+aft_samples <- bind_rows(lapply(list(
+  "Model 1: full sample with CDR"    = dat_m1,
+  "Tracer model (no NAV4694)"        = dat_tracer,
+  "Last CDR = 0"                     = dat_cu,
+  "Model 2: last CDR = 0 with APOE"  = dat_m2
+), function(d) tibble(n = nrow(d), events = sum(d$event))), .id = "data_set")
+
+knitr::kable(aft_samples,
+             caption = paste("AFT model samples. Manuscript: CDR = 0 n = 2,108 (512 A+);",
+                             "CDR = 0 with APOE n = 2,077 (506 A+)."))
+
+## Rows with start_time == end_time would be treated as exactly observed onsets
+cat("Rows with start_time == end_time:",
+    sum(aft_dat$start_time == aft_dat$end_time, na.rm = TRUE), "\n")
+```
+
+```{r aft helpers, echo=FALSE}
+## =============================================================================
+## AFT helper functions
+## =============================================================================
+aft_surv_lhs <- "Surv(start_time, end_time, type = 'interval2')"
+
+## ic_par treats end_time = Inf as right-censored (icenReg documentation)
+fit_aft <- function(rhs, data, dist = aft_dist) {
+  ic_par(as.formula(paste(aft_surv_lhs, "~", rhs)), data = data,
+         model = "aft", dist = dist)
+}
+fit_aft_safe <- function(...) {
+  tryCatch(fit_aft(...), error = function(e) {
+    message("AFT fit failed: ", conditionMessage(e))
+    NULL
+  })
+}
+
+aft_aic <- function(fit) -2 * fit$llk + 2 * length(fit$coefficients)
+
+aft_lrt <- function(full, reduced) {
+  if (is.null(full) || is.null(reduced)) return(c(LR = NA_real_, df = NA_real_, p = NA_real_))
+  LR <- 2 * (full$llk - reduced$llk)
+  df <- length(full$coefficients) - length(reduced$coefficients)
+  c(LR = LR, df = df, p = pchisq(LR, df, lower.tail = FALSE))
+}
+
+## regression terms, named as model.matrix() names them
+aft_terms <- function(rhs, data) {
+  setdiff(colnames(model.matrix(as.formula(paste("~", rhs)), data = data)), "(Intercept)")
+}
+
+## one-row covariate profile with every factor at its reference (first) level
+ref_profile <- function(data) {
+  nd <- data[1, , drop = FALSE]
+  for (v in names(nd)) {
+    if (is.factor(nd[[v]])) nd[[v]] <- factor(levels(data[[v]])[1], levels = levels(data[[v]]))
+  }
+  nd
+}
+
+```
+
+### Baseline distribution
+
+```{r aft distribution, echo=FALSE, message=FALSE, warning=FALSE}
+## Compare baseline distributions by AIC for the two main models, then check
+## the fit visually against the Turnbull curves (chunk "aft diagnostics").
+dist_choices <- c("weibull", "loglogistic", "lnorm")
+
+aft_dist_comparison <- bind_rows(lapply(dist_choices, function(d) {
+  f1 <- fit_aft_safe("cohort + cdr_grp", dat_m1, dist = d)
+  f2 <- fit_aft_safe("apoe4_status + sex", dat_m2, dist = d)
+  tibble(dist        = d,
+         AIC_model1a = if (is.null(f1)) NA_real_ else aft_aic(f1),
+         AIC_model2a = if (is.null(f2)) NA_real_ else aft_aic(f2))
+})) %>%
+  mutate(AIC_total = AIC_model1a + AIC_model2a)
+
+knitr::kable(aft_dist_comparison, digits = 1,
+             caption = "AIC by baseline distribution (lower is better)")
+
+## CHECK: one distribution is used for every model. The default is the lowest
+## total AIC; override here if the visual fit below favours another.
+aft_dist <- aft_dist_comparison$dist[which.min(aft_dist_comparison$AIC_total)]
+cat("Distribution used for all AFT models:", aft_dist, "\n")
+```
+
+### Model fits
+
+```{r aft models, echo=FALSE, message=FALSE, warning=FALSE}
+aft_specs <- list(
+  m1a      = list(rhs = "cohort + cdr_grp",                  data = dat_m1,
+                  label = "1a: cohort + cognitive status (full sample)"),
+  m1_crude = list(rhs = "cohort",                            data = dat_m1,
+                  label = "Cohort only, unadjusted (same participants as 1a)"),
+  m1b      = list(rhs = "cohort * cdr_grp",                  data = dat_m1,
+                  label = "1b: cohort x cognitive status (full sample)"),
+  m1_cdr   = list(rhs = "cdr_grp",                           data = dat_m1,
+                  label = "Cognitive status only (reduced model for cohort LRT)"),
+  tracer   = list(rhs = "tracer + cdr_grp",                  data = dat_tracer,
+                  label = "Tracer + cognitive status (NAV4694 excluded)"),
+  tracer_cdr = list(rhs = "cdr_grp",                         data = dat_tracer,
+                  label = "Cognitive status only, tracer sample (reduced model for tracer LRT)"),
+  m2a      = list(rhs = "apoe4_status + sex",                data = dat_m2,
+                  label = "2a: e4 carrier + sex (CDR = 0)"),
+  m2b      = list(rhs = "apoe4_status * sex",                data = dat_m2,
+                  label = "2b: e4 carrier x sex (CDR = 0)"),
+  m2b_nest = list(rhs = "apoe4_status / sex",                data = dat_m2,
+                  label = "2b nested: sex within e4 carrier groups (CDR = 0)"),
+  m2c      = list(rhs = "apoe4_status + sex + cohort",       data = dat_m2,
+                  label = "2c: 2a + cohort (CDR = 0)"),
+  m2_sex   = list(rhs = "sex",                               data = dat_m2,
+                  label = "Sex only (CDR = 0 with APOE)"),
+  m2_e4    = list(rhs = "apoe4_status",                      data = dat_m2,
+                  label = "e4 carrier only (reduced model for sex LRT in 2a)"),
+  cu_sex   = list(rhs = "sex",                               data = dat_cu,
+                  label = "Sex only (all CDR = 0)")
+)
+
+## Fits are kept in a list so the "save results" chunk does not also export
+## them as semi-parametric models; AFT results are exported below.
+aft_fits <- lapply(aft_specs, function(s) fit_aft_safe(s$rhs, s$data))
+
+## 2b and its nested form are the same model, so log-likelihoods should match
+cat("Log-likelihood, 2b vs nested 2b (should be equal):",
+    aft_fits$m2b$llk, aft_fits$m2b_nest$llk, "\n")
+```
+
+### Sign convention check
+
+```{r aft sign, echo=FALSE}
+## CHECK: the icenReg documentation does not state the sign convention of its
+## AFT coefficients. Under an AFT model, Q(p | x) / Q(p | reference) equals the
+## time ratio at every p, so we compare that ratio (from getFitEsts) with exp(b)
+## and exp(-b) and use whichever matches. All time ratios below are
+## exp(aft_sign * b). The ratios at p = 0.25 and p = 0.5 should also be equal.
+sign_check <- function(fit, data, var, level) {
+  nd <- ref_profile(data)[c(1, 1), , drop = FALSE]
+  nd[[var]] <- factor(c(levels(data[[var]])[1], level), levels = levels(data[[var]]))
+  q <- sapply(c(0.25, 0.5), function(p) getFitEsts(fit, newdata = nd, p = p))  # 2 x 2
+  b <- fit$coefficients[[paste0(var, level)]]
+  c(ratio_p25   = unname(q[2, 1] / q[1, 1]),
+    ratio_p50   = unname(q[2, 2] / q[1, 2]),
+    exp_b       = unname(exp(b)),
+    exp_minus_b = unname(exp(-b)))
+}
+
+aft_sign_checks <- rbind(
+  "e4 carrier (Model 2a)" = sign_check(aft_fits$m2a, dat_m2, "apoe4_status", "carrier"),
+  "Cohort = OASIS (Model 1a)" = sign_check(aft_fits$m1a, dat_m1, "cohort", "OASIS")
+)
+knitr::kable(aft_sign_checks, digits = 4)
+
+same <- function(x, y) isTRUE(all.equal(unname(x), unname(y), tolerance = 1e-3))
+if (all(mapply(same, aft_sign_checks[, "ratio_p50"], aft_sign_checks[, "exp_b"]))) {
+  aft_sign <- 1
+} else if (all(mapply(same, aft_sign_checks[, "ratio_p50"], aft_sign_checks[, "exp_minus_b"]))) {
+  aft_sign <- -1
+} else {
+  stop("Predicted quantile ratios match neither exp(b) nor exp(-b): ",
+       "check the icenReg AFT parameterisation before using these results")
+}
+cat("Time ratio = exp(", aft_sign, "x coefficient)\n")
+```
+
+### Time ratios and likelihood ratio tests
+
+```{r aft tables, echo=FALSE, message=FALSE, warning=FALSE}
+## Time ratios per term
+## CHECK: summaryParameters columns "Estimate", "Std.Error" and "p" are taken
+## from extract_aft_table() in the earlier version of this script.
+aft_coef_table <- function(name) {
+  s_spec <- aft_specs[[name]]
+  fit    <- aft_fits[[name]]
+  if (is.null(fit)) return(NULL)
+  sp  <- summary(fit)$summaryParameters
+  reg <- aft_terms(s_spec$rhs, s_spec$data)
+  missing_terms <- setdiff(reg, rownames(sp))
+  if (length(missing_terms)) {
+    stop("Terms not found in model ", name, ": ", paste(missing_terms, collapse = ", "))
+  }
+  est <- aft_sign * sp[reg, "Estimate"]
+  se  <- sp[reg, "Std.Error"]
+  mm  <- model.matrix(as.formula(paste("~", s_spec$rhs)), data = s_spec$data)
+  tibble(model = name, label = s_spec$label, term = reg,
+         n_term     = colSums(mm[, reg, drop = FALSE]),
+         log_tr     = est,
+         se_log_tr  = se,
+         time_ratio = exp(est),
+         ci_low     = exp(est - 1.96 * se),
+         ci_high    = exp(est + 1.96 * se),
+         p_value    = sp[reg, "p"])
+}
+
+## Onset age at 25% and 50% cumulative risk for the reference profile, and the
+## oldest observed age in the reference group (flags extrapolation).
+aft_reference <- function(name) {
+  s_spec <- aft_specs[[name]]
+  fit    <- aft_fits[[name]]
+  if (is.null(fit)) return(NULL)
+  ref   <- ref_profile(s_spec$data)
+  q_ref <- sapply(c(0.25, 0.5), function(p) getFitEsts(fit, newdata = ref, p = p))
+  vars  <- all.vars(as.formula(paste("~", s_spec$rhs)))
+  in_ref <- Reduce(`&`, lapply(vars, function(v) s_spec$data[[v]] == levels(s_spec$data[[v]])[1]))
+  obs_age <- ifelse(s_spec$data$event == 1, s_spec$data$end_time, s_spec$data$start_time)
+  max_ref <- max(obs_age[in_ref])
+  tibble(model = name, ref_q25 = q_ref[1], ref_q50 = q_ref[2],
+         max_obs_age_ref = max_ref, ref_q50_beyond_data = q_ref[2] > max_ref)
+}
+
+## Years = reference age x (TR - 1). CHECK: the CI applies the TR CI to the
+## reference age and ignores uncertainty in the reference age itself, so the
+## year CIs are approximate. Not computed for interaction terms.
+aft_coef_all <- bind_rows(lapply(names(aft_specs), aft_coef_table)) %>%
+  left_join(bind_rows(lapply(names(aft_specs), aft_reference)), by = "model") %>%
+  mutate(
+    interaction     = grepl(":", term),
+    years_q25       = ifelse(interaction, NA_real_, ref_q25 * (time_ratio - 1)),
+    years_q25_low   = ifelse(interaction, NA_real_, ref_q25 * (ci_low - 1)),
+    years_q25_high  = ifelse(interaction, NA_real_, ref_q25 * (ci_high - 1)),
+    years_q50       = ifelse(interaction, NA_real_, ref_q50 * (time_ratio - 1)),
+    years_q50_low   = ifelse(interaction, NA_real_, ref_q50 * (ci_low - 1)),
+    years_q50_high  = ifelse(interaction, NA_real_, ref_q50 * (ci_high - 1))
+  )
+
+knitr::kable(aft_coef_all %>%
+               select(model, term, n_term, time_ratio, ci_low, ci_high, se_log_tr, p_value,
+                      ref_q25, years_q25, years_q25_low, years_q25_high),
+             digits = 3,
+             caption = paste0("AFT time ratios (", aft_dist, " baseline). ",
+                              "Years = difference in onset age at the reference group's 25th percentile."))
+
+## Model-level summary: n, events, AIC, LR test vs baseline-only model
+## CHECK: the baseline-only model uses "~ 0"; if ic_par does not accept a
+## formula with no covariates, the LR test vs null is reported as NA.
+aft_model_summary <- bind_rows(lapply(names(aft_specs), function(name) {
+  s_spec <- aft_specs[[name]]
+  fit    <- aft_fits[[name]]
+  if (is.null(fit)) return(NULL)
+  null_fit <- fit_aft_safe("0", s_spec$data)
+  lr <- aft_lrt(fit, null_fit)
+  tibble(model = name, label = s_spec$label, dist = aft_dist,
+         n = nrow(s_spec$data), events = sum(s_spec$data$event),
+         llk = fit$llk, AIC = aft_aic(fit),
+         LR_vs_null = lr[["LR"]], df_vs_null = lr[["df"]], p_vs_null = lr[["p"]])
+}))
+knitr::kable(aft_model_summary %>% select(-label), digits = 3,
+             caption = "AFT model summary")
+
+## Likelihood ratio tests for each factor
+lrt_row <- function(test, full, reduced) {
+  r <- aft_lrt(full, reduced)
+  tibble(test = test, LR = r[["LR"]], df = r[["df"]], p = r[["p"]])
+}
+aft_factor_tests <- bind_rows(
+  lrt_row("Cohort, adjusted for cognitive status (1a vs CDR only)",  aft_fits$m1a, aft_fits$m1_cdr),
+  lrt_row("Tracer, adjusted for cognitive status (tracer vs CDR only, NAV4694 excluded)",
+          aft_fits$tracer, aft_fits$tracer_cdr),
+  lrt_row("Cohort x cognitive status (1b vs 1a)",                    aft_fits$m1b, aft_fits$m1a),
+  lrt_row("e4 carrier, adjusted for sex (2a vs sex only)",           aft_fits$m2a, aft_fits$m2_sex),
+  lrt_row("Sex, adjusted for e4 carrier (2a vs e4 carrier only)",    aft_fits$m2a, aft_fits$m2_e4),
+  lrt_row("e4 carrier x sex (2b vs 2a)",                             aft_fits$m2b, aft_fits$m2a)
+)
+knitr::kable(aft_factor_tests, digits = 4, caption = "Likelihood ratio tests")
+
+## Sex within e4 non-carriers and carriers (nested 2b), with years at each
+## group's male reference age (25th and 50th percentiles)
+nd_male <- ref_profile(dat_m2)[c(1, 1), , drop = FALSE]
+nd_male$apoe4_status <- factor(c("noncarrier", "carrier"), levels = levels(dat_m2$apoe4_status))
+q_male <- sapply(c(0.25, 0.5), function(p) getFitEsts(aft_fits$m2b_nest, newdata = nd_male, p = p))
+obs_age_m2 <- ifelse(dat_m2$event == 1, dat_m2$end_time, dat_m2$start_time)
+max_male <- c(noncarrier = max(obs_age_m2[dat_m2$sex == "Male" & dat_m2$apoe4_status == "noncarrier"]),
+              carrier    = max(obs_age_m2[dat_m2$sex == "Male" & dat_m2$apoe4_status == "carrier"]))
+
+aft_sex_within_e4 <- aft_coef_all %>%
+  filter(model == "m2b_nest", grepl(":sexFemale$", term)) %>%
+  mutate(
+    e4_group        = ifelse(grepl("noncarrier", term), "noncarrier", "carrier"),
+    male_q25        = ifelse(e4_group == "noncarrier", q_male[1, 1], q_male[2, 1]),
+    male_q50        = ifelse(e4_group == "noncarrier", q_male[1, 2], q_male[2, 2]),
+    max_obs_age_male = unname(max_male[e4_group]),
+    years_q25       = male_q25 * (time_ratio - 1),
+    years_q25_low   = male_q25 * (ci_low - 1),
+    years_q25_high  = male_q25 * (ci_high - 1),
+    years_q50       = male_q50 * (time_ratio - 1),
+    years_q50_low   = male_q50 * (ci_low - 1),
+    years_q50_high  = male_q50 * (ci_high - 1)
+  ) %>%
+  select(e4_group, term, n_term, time_ratio, ci_low, ci_high, se_log_tr, p_value,
+         male_q25, years_q25, years_q25_low, years_q25_high,
+         male_q50, years_q50, years_q50_low, years_q50_high, max_obs_age_male)
+
+knitr::kable(aft_sex_within_e4, digits = 3,
+             caption = paste("Female vs male time ratio within e4 non-carriers and carriers (CDR = 0).",
+                             "Years at the male 25th / 50th percentile onset age; check male_q50",
+                             "against max_obs_age_male before reporting the 50th percentile."))
+```
+
+```{r aft forest, echo=FALSE, out.width="75%", fig.align='center'}
+## Forest plots of time ratios
+label_term <- function(term, model) {
+  lab <- c(
+    "cohortOASIS"         = "Cohort: OASIS (vs ADNI)",
+    "cohortWISC"          = "Cohort: WISC (vs ADNI)",
+    "cdr_grp0.5+"         = "Impaired, CDR \u2265 0.5 (vs CDR 0)",
+    "sexFemale"           = "Female (vs male)",
+    "apoe4_statuscarrier" = "e4 carrier (vs non-carrier)",
+    "tracerPiB"           = "Tracer: PiB (vs FBP)",
+    "tracerFBB"           = "Tracer: FBB (vs FBP)"
+  )
+  out <- ifelse(term %in% names(lab), lab[term], term)
+  ## in the nested model, the ":" terms are sex effects within each e4 group
+  out <- ifelse(model == "m2b_nest" & term == "apoe4_statusnoncarrier:sexFemale",
+                "Female vs male, e4 non-carriers", out)
+  out <- ifelse(model == "m2b_nest" & term == "apoe4_statuscarrier:sexFemale",
+                "Female vs male, e4 carriers", out)
+  ## in Model 2a the sex effect is assumed common to carriers and non-carriers
+  out <- ifelse(model == "m2a" & term == "sexFemale",
+                "Female vs male (adjusted for e4 status)", out)
+  unname(out)
+}
+
+## If tab has a "panel" column, rows are grouped into labelled panels
+## (used to show which model each estimate comes from)
+aft_forest <- function(tab, title, subtitle = paste0("AFT model, ", aft_dist, " baseline")) {
+  tab <- tab %>% mutate(term_label = label_term(term, model),
+                        term_label = factor(term_label, levels = rev(unique(term_label))))
+  p <- ggplot(tab, aes(x = time_ratio, y = term_label)) +
+    geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+    geom_linerange(aes(xmin = ci_low, xmax = ci_high), linewidth = 0.8) +
+    geom_point(shape = 18, size = 3.5) +
+    labs(x = "Time ratio (95% CI)\n< 1: earlier A+    > 1: later A+", y = NULL,
+         title = title, subtitle = subtitle) +
+    theme_bw(base_size = 12) +
+    theme(panel.grid.minor = element_blank(), plot.title.position = "plot",
+          strip.text = element_text(hjust = 0), strip.background = element_rect(fill = "grey95"))
+  if ("panel" %in% names(tab)) p <- p + facet_wrap(~ panel, ncol = 1, scales = "free_y")
+  p
+}
+
+## Cohort time ratios unadjusted vs adjusted, all in the same participants
+## (dat_m1), so differences between them reflect the adjustment only. The
+## change shows how much of the crude cohort difference reflects the cohorts'
+## clinical composition; overlapping CIs are not a test of the change.
+## CDR time ratios are not shown (not interpretable as effects on onset).
+adj_levels <- c("Unadjusted",
+                "Adjusted for impairment (CDR 0 vs \u2265 0.5)")
+cohort_comp <- aft_coef_all %>%
+  filter(model %in% c("m1_crude", "m1a"), grepl("^cohort", term)) %>%
+  mutate(adjustment = factor(c(m1_crude = adj_levels[1], m1a = adj_levels[2])[model],
+                             levels = adj_levels),
+         term_label = factor(label_term(term, model)))
+
+cohort_plot <- cohort_comp %>%
+  mutate(y = as.numeric(term_label) + c(0.15, -0.15)[as.integer(adjustment)])
+
+p_forest_m1a <- ggplot(cohort_plot, aes(x = time_ratio, y = y, colour = adjustment, shape = adjustment)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_segment(aes(x = ci_low, xend = ci_high, yend = y), linewidth = 0.8) +
+  geom_point(size = 3) +
+  scale_y_continuous(breaks = seq_along(levels(cohort_plot$term_label)),
+                     labels = levels(cohort_plot$term_label)) +
+  scale_colour_manual(values = setNames(c("grey45", "#0072B2"), adj_levels), name = NULL) +
+  scale_shape_manual(values = setNames(c(16, 18), adj_levels), name = NULL) +
+  labs(x = "Time ratio (95% CI)\n< 1: earlier A+    > 1: later A+", y = NULL,
+       title = "Model 1: cohort time ratios",
+       subtitle = paste0("Unadjusted and adjusted for cognitive impairment\n",
+                         "AFT model, ", aft_dist, " baseline; same participants in both models (n = ",
+                         format(nrow(dat_m1), big.mark = ","), ")")) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+        legend.direction = "vertical", plot.title.position = "plot")
+
+knitr::kable(cohort_comp %>% select(adjustment, term, time_ratio, ci_low, ci_high, p_value),
+             digits = 3, caption = "Cohort time ratios, unadjusted and adjusted (same participants)")
+## Model 2: rows grouped by the model they come from. 2a assumes one sex
+## effect for carriers and non-carriers; 2b (nested form of the carrier x sex
+## model) estimates the sex effect separately within each e4 group.
+m2_panels <- c("Model 2a: e4 carrier status + sex",
+               "Model 2b: sex within e4 groups (carrier \u00d7 sex interaction)")
+m2_tab <- aft_coef_all %>%
+  filter((model == "m2a") | (model == "m2b_nest" & grepl(":sexFemale$", term))) %>%
+  mutate(panel = factor(ifelse(model == "m2a", m2_panels[1], m2_panels[2]), levels = m2_panels))
+p_forest_m2  <- aft_forest(m2_tab, "Model 2: APOE e4 carrier status and sex, last CDR = 0",
+                           subtitle = paste0("AFT model, ", aft_dist, " baseline; n = ",
+                                             format(nrow(dat_m2), big.mark = ",")))
+p_forest_m1a
+p_forest_m2
+
+tiff(file.path(surv_dir, "aft_forest_model1a.tiff"), units = "in", width = 7, height = 4.5, res = 600)
+print(p_forest_m1a)
+dev.off()
+tiff(file.path(surv_dir, "aft_forest_model2.tiff"), units = "in", width = 7, height = 5, res = 600)
+print(p_forest_m2)
+dev.off()
+```
+
+### AFT diagnostics
+
+Three checks, each using single-factor models: (1) model-predicted cumulative risk against the Turnbull curves, drawn only up to the oldest observed age in each group; (2) Turnbull quantiles of each group against the reference group, which under an AFT model lie on a line through the origin with slope equal to the time ratio (dashed); (3) a likelihood ratio test comparing separate baseline fits per group with the pooled AFT model. A significant result means the groups differ in the shape of the onset-age distribution, not only by a time ratio. With samples this large, small departures can be significant, so read the tests together with the plots.
+
+```{r aft diagnostics, echo=FALSE, message=FALSE, warning=FALSE, out.width="75%", fig.align='center'}
+## (1) Model-predicted vs Turnbull cumulative risk
+aft_overlay <- function(var, data, title) {
+  tb   <- survfit(as.formula(paste(aft_surv_lhs, "~", var)), data = data)
+  ages <- seq(40, 100, by = 0.5)
+  s    <- summary(tb, times = ages, extend = FALSE)
+  tb_df <- tibble(group = sub("^[^=]*=", "", as.character(s$strata)),
+                  age = s$time, risk = 1 - s$surv, source = "Turnbull")
+  fit <- fit_aft(var, data)
+  lv  <- levels(data[[var]])
+  obs_age <- ifelse(data$event == 1, data$end_time, data$start_time)
+  md <- bind_rows(lapply(lv, function(l) {
+    nd <- ref_profile(data)
+    nd[[var]] <- factor(l, levels = lv)
+    a <- ages[ages <= max(obs_age[data[[var]] == l])]
+    tibble(group = l, age = a, risk = as.numeric(getFitEsts(fit, newdata = nd, q = a)),
+           source = paste0("AFT (", aft_dist, ")"))
+  }))
+  ggplot(bind_rows(tb_df, md), aes(x = age, y = risk, colour = group, linetype = source)) +
+    geom_line(linewidth = 0.8) +
+    coord_cartesian(ylim = c(0, 1)) +
+    labs(x = "Age (years)", y = "Cumulative risk of A+", title = title,
+         colour = NULL, linetype = NULL) +
+    theme_bw() +
+    theme(panel.grid.minor = element_blank())
+}
+
+p_overlay_cohort <- aft_overlay("cohort",   dat_m1, "Cohort (full sample with CDR)")
+p_overlay_cdr    <- aft_overlay("cdr_grp",  dat_m1, "Impaired vs unimpaired (full sample with CDR)")
+p_overlay_e4     <- aft_overlay("apoe4_status", dat_m2, "e4 carrier status (last CDR = 0)")
+p_overlay_sex    <- aft_overlay("sex",      dat_m2, "Sex (last CDR = 0 with APOE)")
+p_overlay_cohort
+p_overlay_cdr
+p_overlay_e4
+p_overlay_sex
+
+## (2) Turnbull quantiles of each group vs the reference group
+aft_qq <- function(var, data, title, probs = seq(0.05, 0.5, by = 0.05)) {
+  tb  <- survfit(as.formula(paste(aft_surv_lhs, "~", var)), data = data)
+  q   <- quantile(tb, probs = probs, conf.int = FALSE)
+  rownames(q) <- sub("^[^=]*=", "", rownames(q))
+  lv  <- levels(data[[var]])
+  fit <- fit_aft(var, data)
+  qq  <- bind_rows(lapply(lv[-1], function(l) {
+    tibble(group = l, prob = probs,
+           ref_age = as.numeric(q[lv[1], ]), grp_age = as.numeric(q[l, ]),
+           tr = exp(aft_sign * fit$coefficients[[paste0(var, l)]]))
+  })) %>%
+    filter(!is.na(ref_age), !is.na(grp_age))
+  ggplot(qq, aes(x = ref_age, y = grp_age, colour = group)) +
+    geom_abline(intercept = 0, slope = 1, colour = "grey70") +
+    geom_abline(aes(intercept = 0, slope = tr, colour = group), linetype = "dashed") +
+    geom_point(size = 2) +
+    labs(x = paste0("Age at cumulative risk p, reference (", lv[1], ")"),
+         y = "Age at cumulative risk p, group", colour = NULL, title = title,
+         subtitle = "p = 5% to 50%; dashed = AFT time ratio; grey = identity") +
+    theme_bw() +
+    theme(panel.grid.minor = element_blank())
+}
+
+p_qq_cohort <- aft_qq("cohort",   dat_m1, "Cohort quantiles vs ADNI")
+p_qq_e4     <- aft_qq("apoe4_status", dat_m2, "e4 carrier quantiles vs non-carriers (CDR = 0)")
+p_qq_sex    <- aft_qq("sex",      dat_m2, "Female quantiles vs male (CDR = 0 with APOE)")
+p_qq_cohort
+p_qq_e4
+p_qq_sex
+
+## (3) Common-shape test: separate baseline fit per group vs pooled AFT model.
+## Pooled: n_base baseline parameters + (k - 1) time ratios; separate: k x n_base.
+## CHECK: separate fits use "~ 0" (no covariates); NA if ic_par does not accept it.
+aft_shape_test <- function(var, data) {
+  pooled <- fit_aft_safe(var, data)
+  sep    <- lapply(split(data, data[[var]]), function(d) fit_aft_safe("0", d))
+  if (is.null(pooled) || any(vapply(sep, is.null, logical(1)))) {
+    return(tibble(variable = var, k = NA_real_, LR = NA_real_, df = NA_real_, p = NA_real_))
+  }
+  k      <- nlevels(data[[var]])
+  n_base <- length(pooled$coefficients) - (k - 1)
+  LR     <- 2 * (sum(vapply(sep, function(f) f$llk, numeric(1))) - pooled$llk)
+  df     <- (n_base - 1) * (k - 1)
+  tibble(variable = var, k = k, LR = LR, df = df, p = pchisq(LR, df, lower.tail = FALSE))
+}
+
+aft_shape_tests <- bind_rows(
+  aft_shape_test("cohort",   dat_m1)   %>% mutate(data_set = "Full sample with CDR"),
+  aft_shape_test("cdr_grp",  dat_m1)   %>% mutate(data_set = "Full sample with CDR"),
+  aft_shape_test("apoe4_status", dat_m2) %>% mutate(data_set = "CDR = 0 with APOE"),
+  aft_shape_test("sex",      dat_m2)   %>% mutate(data_set = "CDR = 0 with APOE")
+)
+knitr::kable(aft_shape_tests, digits = 4,
+             caption = "Common-shape test (separate baseline per group vs pooled AFT)")
+
+for (nm in c("p_overlay_cohort", "p_overlay_cdr", "p_overlay_e4", "p_overlay_sex",
+             "p_qq_cohort", "p_qq_e4", "p_qq_sex")) {
+  tiff(file.path(surv_dir, paste0("aft_diag_", sub("^p_", "", nm), ".tiff")),
+       units = "in", width = 6.5, height = 5, res = 600)
+  print(get(nm))
+  dev.off()
+}
+```
+
+### Sex: overall vs within e4 groups (Reviewer 2, point 7)
+
+Among CDR = 0 participants, median EAOA was later in women overall but earlier in women within both e4 carriers and non-carriers, with almost identical carrier proportions by sex. The 31 CDR = 0 participants without APOE are included in the overall sex comparison but not in the e4-stratified one. Here the overall sex comparison is repeated in the participants with APOE.
+
+```{r aft sex check, echo=FALSE, message=FALSE, warning=FALSE}
+## Participants with last CDR = 0 but no APOE
+dat_cu %>%
+  filter(is.na(apoe4_status)) %>%
+  count(sex, event, name = "n") %>%
+  knitr::kable(caption = "Last CDR = 0 without APOE, by sex and A+ status")
+
+sex_apoe_avail_cdr0_survfit <- survfit(Surv(start_time, end_time, type = "interval2") ~ sex,
+                                       data = dat_m2)
+sex_cdr0_survfit               # all last CDR = 0 (existing analysis)
+sex_apoe_avail_cdr0_survfit    # last CDR = 0 with APOE
+
+## Interval-censored log-rank test for sex in CDR = 0 with APOE. Off by
+## default because log-rank tests are slow; set TRUE to run.
+run_logrank_check <- FALSE
+if (run_logrank_check) {
+  pairwise_sex_apoe_avail_cdr0 <- pairwise_ictest(dat_m2, "sex")
+  print(pairwise_sex_apoe_avail_cdr0)
+}
+
+knitr::kable(aft_coef_all %>%
+               filter(model %in% c("cu_sex", "m2_sex", "m2a"), term == "sexFemale") %>%
+               select(model, label, n_term, time_ratio, ci_low, ci_high, p_value,
+                      ref_q25, years_q25, years_q25_low, years_q25_high),
+             digits = 3, caption = "Female vs male time ratio, overall and adjusted for e4 carrier status")
+```
+
+```{r aft export, echo=FALSE}
+## Export AFT results (q_tab_dir from chunk "aft dependencies")
+write.csv(aft_samples,          file.path(q_tab_dir, "aft_samples.csv"),            row.names = FALSE)
+write.csv(aft_dist_comparison,  file.path(q_tab_dir, "aft_distribution_aic.csv"),   row.names = FALSE)
+write.csv(data.frame(check = rownames(aft_sign_checks), aft_sign_checks, row.names = NULL),
+          file.path(q_tab_dir, "aft_sign_check.csv"), row.names = FALSE)
+write.csv(aft_coef_all,         file.path(q_tab_dir, "aft_time_ratios.csv"),        row.names = FALSE)
+write.csv(aft_model_summary,    file.path(q_tab_dir, "aft_model_summary.csv"),      row.names = FALSE)
+write.csv(aft_factor_tests,     file.path(q_tab_dir, "aft_lrt_tests.csv"),          row.names = FALSE)
+write.csv(aft_sex_within_e4,    file.path(q_tab_dir, "aft_sex_within_e4.csv"),      row.names = FALSE)
+write.csv(aft_shape_tests,      file.path(q_tab_dir, "aft_shape_tests.csv"),        row.names = FALSE)
+write.csv(cohort_comp, file.path(q_tab_dir, "aft_cohort_unadjusted_vs_adjusted.csv"), row.names = FALSE)
+```
+
+### Supplementary table
+
+```{r aft supplementary table, echo=FALSE}
+## Supplementary Table S[X] (Reviewer 1, point 8). Models, terms and LRTs as
+## listed in the response draft. Written to aft_table_supplement.csv, and to
+## aft_table_supplement.docx if flextable and officer are installed.
+fmt_num  <- function(x, d) gsub("-", "\u2212", formatC(x, format = "f", digits = d, big.mark = ","))
+fmt_sign <- function(x) paste0(ifelse(x > 0, "+", ""), fmt_num(x, 1))
+fmt_p    <- function(p) ifelse(p < 0.001, "<0.001", formatC(p, format = "f", digits = 3))
+blank_cols <- function(row, type) {
+  tibble(row = row, tr = "", se = "", p = "", years = "", ref_age = "", type = type)
+}
+
+## Model header: n, events, AIC
+tab_header <- function(title, m) {
+  s <- aft_model_summary %>% filter(.data$model == m)
+  blank_cols(sprintf("%s (n = %s; %s A+; AIC %s)", title, fmt_num(s$n, 0),
+                     fmt_num(s$events, 0), fmt_num(s$AIC, 1)), "header")
+}
+
+## Term rows. labels: named vector, term = label, in display order.
+## no_years: terms with no difference in years (cognitive impairment).
+tab_terms <- function(m, labels, no_years = character(0)) {
+  d <- aft_coef_all %>% filter(.data$model == m, .data$term %in% names(labels))
+  d <- d[match(names(labels), d$term), ]
+  if (m == "m2b_nest") {
+    ## sex within e4 groups: years at each group's male 25th percentile
+    sw  <- aft_sex_within_e4[match(d$term, aft_sex_within_e4$term), ]
+    has <- !is.na(sw$term)
+    d$ref_q25[has]        <- sw$male_q25[has]
+    d$years_q25[has]      <- sw$years_q25[has]
+    d$years_q25_low[has]  <- sw$years_q25_low[has]
+    d$years_q25_high[has] <- sw$years_q25_high[has]
+  }
+  ny <- d$term %in% no_years
+  tibble(
+    row     = unname(labels[d$term]),
+    tr      = sprintf("%s (%s\u2013%s)", fmt_num(d$time_ratio, 3), fmt_num(d$ci_low, 3), fmt_num(d$ci_high, 3)),
+    se      = fmt_num(d$se_log_tr, 3),
+    p       = fmt_p(d$p_value),
+    years   = ifelse(ny, "", sprintf("%s (%s to %s)", fmt_sign(d$years_q25),
+                                     fmt_num(d$years_q25_low, 1), fmt_num(d$years_q25_high, 1))),
+    ref_age = ifelse(ny, "", fmt_num(d$ref_q25, 1)),
+    type    = "term"
+  )
+}
+
+## LRT row. r: c(LR, df, p) as returned by aft_lrt()
+tab_lrt <- function(label, r) {
+  p_txt <- ifelse(r[["p"]] < 0.001, "< 0.001", paste("=", formatC(r[["p"]], format = "f", digits = 3)))
+  blank_cols(sprintf("LRT, %s: \u03c7\u00b2(%d) = %s, p %s", label, as.integer(r[["df"]]),
+                     fmt_num(r[["LR"]], 2), p_txt), "lrt")
+}
+
+s_crude <- aft_model_summary %>% filter(model == "m1_crude")
+lrt_crude <- c(LR = s_crude$LR_vs_null, df = s_crude$df_vs_null, p = s_crude$p_vs_null)
+lab_cdr <- c("cdr_grp0.5+" = "Impaired (CDR \u2265 0.5) vs unimpaired (CDR 0)")
+
+aft_supp_table <- bind_rows(
+  tab_header("Model 1. Cohort, unadjusted", "m1_crude"),
+  tab_terms("m1_crude", c(cohortOASIS = "OASIS vs ADNI", cohortWISC = "WISC vs ADNI")),
+  tab_lrt("cohort (vs intercept only)", lrt_crude),
+  tab_header("Model 2. Cohort + cognitive impairment", "m1a"),
+  tab_terms("m1a", c(cohortOASIS = "OASIS vs ADNI", cohortWISC = "WISC vs ADNI", lab_cdr),
+            no_years = "cdr_grp0.5+"),
+  tab_lrt("cohort", aft_lrt(aft_fits$m1a, aft_fits$m1_cdr)),
+  tab_header("Model 3. Tracer + cognitive impairment (NAV4694 excluded)", "tracer"),
+  tab_terms("tracer", c(tracerPiB = "PiB vs FBP", tracerFBB = "FBB vs FBP", lab_cdr),
+            no_years = "cdr_grp0.5+"),
+  tab_lrt("tracer", aft_lrt(aft_fits$tracer, aft_fits$tracer_cdr)),
+  tab_header("Model 4. \u03b54 carrier + sex (cognitively unimpaired with APOE)", "m2a"),
+  tab_terms("m2a", c(apoe4_statuscarrier = "\u03b54 carrier vs non-carrier",
+                     sexFemale = "Female vs male")),
+  tab_lrt("\u03b54 carrier", aft_lrt(aft_fits$m2a, aft_fits$m2_sex)),
+  tab_lrt("sex", aft_lrt(aft_fits$m2a, aft_fits$m2_e4)),
+  tab_header("Model 5. \u03b54 carrier \u00d7 sex (cognitively unimpaired with APOE)", "m2b_nest"),
+  tab_terms("m2b_nest", c(apoe4_statuscarrier = "\u03b54 carrier vs non-carrier, males",
+                          "apoe4_statusnoncarrier:sexFemale" = "Female vs male, \u03b54 non-carriers",
+                          "apoe4_statuscarrier:sexFemale" = "Female vs male, \u03b54 carriers")),
+  tab_lrt("\u03b54 carrier \u00d7 sex (vs Model 4)", aft_lrt(aft_fits$m2b, aft_fits$m2a))
+)
+
+aft_supp_cols <- c("Model / term", "Time ratio (95% CI)", "SE (log time ratio)", "p",
+                   "Difference, years (95% CI)", "Reference age, years")
+aft_supp_note <- paste(
+  "Log-normal accelerated failure time models (icenReg::ic_par) of the interval-censored age at amyloid onset:",
+  "for participants A+ at their aligned (final) scan, the bootstrapped 95% CI of EAOA; A\u2212 participants were",
+  "right-censored at their age at that scan. Time ratio = exp(coefficient), the factor by which onset age differs",
+  "from the reference group (< 1, earlier onset); SE is for the log time ratio; p, Wald test. LRT, likelihood ratio",
+  "test of the model with vs without the factor (Model 1: vs an intercept-only model; Model 5: vs Model 4).",
+  "Difference in years = reference age \u00d7 (time ratio \u2212 1), where the reference age is the model-predicted",
+  "age at 25% cumulative A+ risk in the reference group (Models 1\u20133: ADNI or FBP, CDR 0 in Models 2\u20133;",
+  "Models 4\u20135: male \u03b54 non-carriers, or male \u03b54 carriers for the sex difference within carriers);",
+  "its CI applies the time-ratio CI to the same reference age and is approximate. Cognitive impairment: global",
+  "CDR \u2265 0.5 vs 0 within 2 years of the aligned scan; participants without a CDR in this window (n = 105)",
+  "were excluded from Models 1\u20133. Impairment is partly a consequence of earlier amyloid onset and is included",
+  "to account for recruitment by clinical status, so its time ratio is not interpreted as an effect on onset.",
+  "Model 3 excludes NAV4694 (21 participants, 1 A+). Models 4\u20135: cognitively unimpaired participants (CDR 0)",
+  "with APOE genotype; Model 5 is parameterized to give the sex difference within \u03b54 non-carriers and carriers.",
+  "A+, amyloid positive (\u2265 20 CL); AIC, Akaike information criterion; CDR, Clinical Dementia Rating;",
+  "EAOA, estimated amyloid onset age."
+)
+
+knitr::kable(aft_supp_table %>% select(-type), col.names = aft_supp_cols,
+             caption = "Supplementary Table S[X]: AFT model results")
+
+write.csv(setNames(aft_supp_table %>% select(-type), aft_supp_cols),
+          file.path(q_tab_dir, "aft_table_supplement.csv"), row.names = FALSE, fileEncoding = "UTF-8")
+
+## Word version of Table S[X] (aft_table_supplement.docx): landscape US Letter,
+## Arial 9 pt, shaded model rows, italic LRT rows. Requires the flextable and
+## officer packages: install.packages(c("flextable", "officer")).
+aft_word_path <- file.path(q_tab_dir, "aft_table_supplement.docx")
+aft_word_pkgs <- c("flextable", "officer")
+aft_word_missing <- aft_word_pkgs[!vapply(aft_word_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+
+if (length(aft_word_missing)) {
+  warning("Word table not written: install ", paste(aft_word_missing, collapse = " and "),
+          " (install.packages(c(\"flextable\", \"officer\"))). The CSV version was written.")
+} else {
+  tryCatch({
+    ft_dat <- setNames(aft_supp_table %>% select(-type), aft_supp_cols)
+    hdr  <- which(aft_supp_table$type == "header")
+    lrt  <- which(aft_supp_table$type == "lrt")
+    term <- which(aft_supp_table$type == "term")
+
+    ft <- flextable::flextable(ft_dat)
+    ft <- flextable::theme_booktabs(ft)
+    ft <- flextable::font(ft, fontname = "Arial", part = "all")
+    ft <- flextable::fontsize(ft, size = 9, part = "all")
+    ft <- flextable::bold(ft, part = "header")
+    ## model rows and LRT rows span the full width
+    ft <- flextable::merge_h_range(ft, i = c(hdr, lrt), j1 = 1, j2 = ncol(ft_dat), part = "body")
+    ft <- flextable::bg(ft, i = hdr, bg = "#EDEDED", part = "body")
+    ft <- flextable::bold(ft, i = hdr, part = "body")
+    ft <- flextable::italic(ft, i = lrt, part = "body")
+    ft <- flextable::padding(ft, i = c(term, lrt), j = 1, padding.left = 14, part = "body")
+    ft <- flextable::align(ft, j = 2:ncol(ft_dat), align = "center", part = "all")
+    ft <- flextable::align(ft, j = 1, align = "left", part = "all")
+    ## column widths in inches (sum 9 in = landscape Letter with 1 in side margins)
+    ft <- flextable::width(ft, j = seq_len(ncol(ft_dat)), width = c(3.0, 1.5, 0.85, 0.65, 1.9, 1.1))
+    ft <- flextable::set_table_properties(ft, layout = "fixed")
+    ft <- flextable::add_footer_lines(ft, aft_supp_note)
+    ft <- flextable::fontsize(ft, size = 8, part = "footer")
+    ft <- flextable::set_caption(ft, caption = "Table S[X]. Accelerated failure time models of estimated amyloid onset age")
+
+    landscape <- officer::prop_section(
+      page_size    = officer::page_size(width = 8.5, height = 11, orient = "landscape"),
+      page_margins = officer::page_mar(top = 0.75, bottom = 0.75, left = 1, right = 1)
+    )
+    flextable::save_as_docx(ft, path = aft_word_path, pr_section = landscape)
+    cat("Written:", aft_word_path, "\n")
+  }, error = function(e) warning("Word table not written: ", conditionMessage(e)))
+}
+```
+

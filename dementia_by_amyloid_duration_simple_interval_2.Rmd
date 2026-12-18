@@ -1,0 +1,282 @@
+---
+title: "Dementia Risk by Amyloid Duration (Overall)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: paged
+---
+
+Simple version: one overall curve of the cumulative risk of dementia (global CDR $\geq$ 1) by
+years since estimated amyloid onset (EAOA), with no stratification, group tests or models.
+
+**Sample:** participants A+ by their last scan with an EAOA estimate. Amyloid duration at each CDR
+visit = age at appointment $-$ EAOA.
+
+**Main method: Turnbull (interval-censored) estimate.**
+- **Dementia timing.** Each person's dementia onset is only known to lie between their last
+  CDR < 1 visit (`L`) and their first CDR $\geq$ 1 visit (`R`). The Turnbull estimator uses that
+  whole interval rather than assuming a single onset time. People who never reach CDR $\geq$ 1
+  are dementia-free up to their last visit (`R` = $\infty$).
+- **Limitation.** Turnbull cannot account for late entry: it treats everyone as followed from
+  amyloid onset, even if their first CDR visit was years later, which can understate early risk.
+- **Exclusions.** Dementia at the first CDR visit, dementia before estimated onset, or no CDR
+  follow-up after onset.
+
+**Sensitivity analyses** (end of document): a Kaplan-Meier estimate with delayed entry and
+dementia placed at the interval midpoint, and a Turnbull estimate restricted to participants
+whose first CDR visit was within 2 years of onset.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+```
+
+```{r inputs}
+library(survival)
+library(ggsurvfit)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+data_dir <- "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/data"
+out_dir  <- "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/dementia_survival"
+tab_dir  <- file.path(out_dir, "tables")
+dir.create(tab_dir, recursive = TRUE, showWarnings = FALSE)
+
+eaoa_file     <- file.path(data_dir, "wcwm_pooled_survival_dataset_ADI_CDR.csv")
+cdr_long_file <- file.path(data_dir, "cdr_20260501.csv")   # set to your CDR file (.csv / .tsv / .txt)
+
+onset_col        <- "estaget0"   # time origin (EAOA point estimate)
+dementia_cdr     <- 1                      # dementia = global CDR >= this value
+cum_times        <- c(5, 10, 15, 20)       # years since onset for the risk table
+min_at_risk_plot <- 10                     # curve drawn until fewer than this many remain in follow-up
+```
+
+```{r load data}
+part <- read.csv(eaoa_file) %>%
+  mutate(participant_id = as.character(participant_id))
+stopifnot(!anyDuplicated(part$participant_id))
+
+amy_pos <- part %>%
+  filter(amy_status_last == "positive", !is.na(.data[[onset_col]])) %>%
+  mutate(onset_age = .data[[onset_col]])
+
+read_any <- function(f) {
+  if (grepl("\\.(tsv|txt)$", f, ignore.case = TRUE)) read.delim(f) else read.csv(f)
+}
+cdr_long <- read_any(cdr_long_file) %>%
+  transmute(participant_id = as.character(participant_id),
+            age            = as.numeric(age_at_appointment),
+            cdr_global     = as.numeric(global_cdr)) %>%
+  filter(!is.na(age), !is.na(cdr_global)) %>%
+  distinct()
+
+## amyloid duration at every CDR visit, for everyone with an EAOA (A- flagged; durations extrapolated)
+cdr_visits_dur <- cdr_long %>%
+  inner_join(part %>%
+               filter(!is.na(.data[[onset_col]])) %>%
+               select(participant_id, amy_status_last, all_of(onset_col)),
+             by = "participant_id") %>%
+  mutate(amyloid_duration = age - .data[[onset_col]],
+         dementia         = as.integer(cdr_global >= dementia_cdr)) %>%
+  arrange(participant_id, age) %>%
+  rename(age_at_appointment = age, global_cdr = cdr_global)
+write.csv(cdr_visits_dur, file.path(tab_dir, "cdr_visits_amyloid_duration.csv"), row.names = FALSE)
+```
+
+```{r build analysis data}
+## one row per A+ participant on the amyloid-duration time scale
+per <- cdr_long %>%
+  inner_join(amy_pos %>% select(participant_id, onset_age), by = "participant_id") %>%
+  mutate(dur = age - onset_age,
+         dem = cdr_global >= dementia_cdr) %>%
+  arrange(participant_id, age) %>%
+  group_by(participant_id) %>%
+  summarise(
+    n_visits  = n(),
+    first_dur = dur[1],
+    dem_first = dem[1],
+    idx_dem   = if (any(dem)) which(dem)[1] else NA_integer_,
+    R         = if (!is.na(idx_dem)) dur[idx_dem] else Inf,   # first CDR >= 1 visit
+    L         = if (is.na(idx_dem)) dur[n()] else if (idx_dem > 1) dur[idx_dem - 1] else NA_real_,
+    .groups = "drop"
+  )
+
+dem_all <- amy_pos %>%
+  left_join(per, by = "participant_id") %>%
+  mutate(
+    event = as.integer(is.finite(R)),
+    exclusion = case_when(
+      is.na(n_visits)     ~ "No CDR visits",
+      dem_first           ~ "Dementia at first CDR visit",
+      event == 1 & R <= 0 ~ "Dementia before estimated amyloid onset",
+      event == 0 & L <= 0 ~ "No CDR visit after estimated amyloid onset",
+      TRUE                ~ NA_character_
+    ),
+    L     = pmax(L, 0),
+    entry = pmax(first_dur, 0),                        # delayed entry
+    exit  = ifelse(event == 1, (L + R) / 2, L),        # midpoint, or censoring time
+    exclusion = ifelse(is.na(exclusion) & exit <= entry,
+                       "No CDR follow-up after first post-onset visit", exclusion)
+  )
+
+dd <- dem_all %>% filter(is.na(exclusion))
+
+flow <- bind_rows(
+  tibble(step = "Participants in EAOA file", n = nrow(part)),
+  tibble(step = "A+ by last scan with an EAOA estimate", n = nrow(amy_pos)),
+  dem_all %>% filter(!is.na(exclusion)) %>% count(exclusion) %>%
+    transmute(step = paste0("Excluded: ", exclusion), n = n),
+  tibble(step = "Analysis sample", n = nrow(dd)),
+  tibble(step = "Dementia events (CDR >= 1)", n = sum(dd$event)),
+  tibble(step = "Median years since onset at entry", n = round(median(dd$entry), 1)),
+  tibble(step = "Median years since onset at event / censoring", n = round(median(dd$exit), 1))
+)
+write.csv(flow, file.path(tab_dir, "participant_flow.csv"), row.names = FALSE)
+knitr::kable(flow, caption = "Participant flow")
+```
+
+### Cumulative risk of dementia by amyloid duration
+
+```{r curve, out.width="75%", fig.align='center'}
+## Turnbull (interval-censored) estimate: main analysis
+fit_tb <- survfit(Surv(L, R, type = "interval2") ~ 1, data = dd)
+
+## time at which only `min_at_risk_plot` participants remain in follow-up
+x_max <- sort(dd$exit, decreasing = TRUE)[min(min_at_risk_plot, nrow(dd))]
+
+## lay-audience figure
+p_main <- ggsurvfit(fit_tb,
+                    type = "risk",
+                    linewidth = 1) +
+  add_confidence_interval() +
+  scale_ggsurvfit(x_scales = list(breaks = seq(0, 50, by = 5))) +
+  labs(
+    x = "Years since amyloid began building up in the brain",
+    y = "Chance of developing dementia"
+  ) +
+  coord_cartesian(xlim = c(0, x_max), ylim = c(0, 1)) +
+  theme_bw() +
+  theme(
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 13),
+    plot.title = element_text(size = 18, face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+p_main
+
+tiff(file.path(out_dir, "dementia_risk_overall.tiff"), units = "in", width = 6.5, height = 5, res = 600)
+print(p_main)
+dev.off()
+```
+
+```{r tables}
+## cumulative risk at fixed durations (durations beyond follow-up are dropped)
+s <- summary(fit_tb, times = cum_times, extend = FALSE)
+cum_risk <- tibble(years  = s$time,
+                   risk   = 1 - s$surv,
+                   lower  = 1 - s$upper,
+                   upper  = 1 - s$lower) %>%
+  mutate(`Risk (95% CI)` = sprintf("%.1f%% (%.1f, %.1f)", 100 * risk, 100 * lower, 100 * upper))
+
+## years since onset at which cumulative risk reaches 25% and 50%
+q <- quantile(fit_tb, probs = c(0.25, 0.5), conf.int = TRUE)
+if (!is.list(q)) q <- list(quantile = q, lower = q * NA, upper = q * NA)
+years_to_risk <- tibble(cum_risk = c(0.25, 0.5),
+                        years = as.numeric(q$quantile),
+                        lower = as.numeric(q$lower),
+                        upper = as.numeric(q$upper))
+
+cat("Turnbull, all participants: n =", nrow(dd), "; events =", sum(dd$event), "\n")
+
+write.csv(cum_risk,      file.path(tab_dir, "cumulative_risk_overall.csv"), row.names = FALSE)
+write.csv(years_to_risk, file.path(tab_dir, "years_to_risk_overall.csv"), row.names = FALSE)
+
+knitr::kable(cum_risk %>% select(years, `Risk (95% CI)`),
+             caption = "Cumulative risk of dementia by years since amyloid onset (Turnbull)")
+knitr::kable(years_to_risk, digits = 1,
+             caption = "Years since amyloid onset at which cumulative dementia risk reaches 25% / 50% (NA = not reached)")
+```
+
+### Sensitivity analyses
+
+Two alternative estimates check whether the main curve depends on how dementia timing and late
+entry are handled:
+
+- **KM, delayed entry (midpoint):** Kaplan-Meier with dementia placed at the midpoint between
+  the last CDR < 1 and first CDR $\geq$ 1 visits. Participants enter the risk set at their first
+  CDR visit after onset, so late entry is handled.
+- **Turnbull, early entry:** the main method restricted to participants whose first CDR visit
+  was within 2 years of onset (`early_entry_max`), for whom late entry matters least.
+
+Close agreement with the main curve suggests neither interval handling nor late entry is
+driving the results. If the main curve runs below the delayed-entry KM early on, that is most
+likely the missing late-entry adjustment.
+
+```{r sensitivity, out.width="75%", fig.align='center'}
+early_entry_max <- 2   # years since onset at first CDR visit for the early-entry subset
+
+dd_early <- dd %>% filter(entry <= early_entry_max)
+
+fit_km       <- survfit(Surv(entry, exit, event) ~ 1, data = dd)
+fit_tb_early <- survfit(Surv(L, R, type = "interval2") ~ 1, data = dd_early)
+
+cat("Turnbull, first CDR visit within", early_entry_max, "years of onset: n =", nrow(dd_early),
+    "; events =", sum(dd_early$event), "\n")
+
+## overlay: main Turnbull vs sensitivity estimates
+method_labels <- c(tb       = "Turnbull, all participants (main)",
+                   km       = "KM, delayed entry (midpoint)",
+                   tb_early = paste0("Turnbull, first CDR visit <= ", early_entry_max, " y after onset"))
+
+curves <- bind_rows(
+  tidy_survfit(fit_tb,       type = "risk") %>% mutate(method = method_labels[["tb"]]),
+  tidy_survfit(fit_km,       type = "risk") %>% mutate(method = method_labels[["km"]]),
+  tidy_survfit(fit_tb_early, type = "risk") %>% mutate(method = method_labels[["tb_early"]])
+) %>%
+  mutate(method = factor(method, levels = unname(method_labels)))
+
+p_compare <- ggplot(curves, aes(x = time, y = estimate, colour = method, fill = method)) +
+  stat_stepribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.15, colour = NA) +
+  geom_step(linewidth = 0.9) +
+  scale_x_continuous(breaks = seq(0, 50, by = 5)) +
+  scale_y_continuous(labels = scales::percent) +
+  coord_cartesian(xlim = c(0, x_max), ylim = c(0, 1)) +
+  scale_colour_manual(values = c("#0072B2", "#D55E00", "#009E73")) +
+  scale_fill_manual(values = c("#0072B2", "#D55E00", "#009E73")) +
+  labs(x = "Years since estimated amyloid onset",
+       y = "Cumulative risk of dementia (CDR >= 1)",
+       title = "Main estimate vs sensitivity analyses") +
+  theme_bw() +
+  theme(legend.position = "bottom", legend.direction = "vertical", legend.title = element_blank())
+p_compare
+
+tiff(file.path(out_dir, "dementia_risk_overall_sensitivity.tiff"), units = "in", width = 7, height = 6, res = 600)
+print(p_compare)
+dev.off()
+
+## comparison table at fixed durations
+risk_at <- function(fit, label, n) {
+  s <- summary(fit, times = cum_times, extend = FALSE)
+  tibble(years = round(s$time, 6), risk = 1 - s$surv, lower = 1 - s$upper, upper = 1 - s$lower) %>%
+    right_join(tibble(years = round(cum_times, 6)), by = "years") %>%
+    arrange(years) %>%
+    mutate(method = label, n = n, .before = 1)
+}
+
+compare_long <- bind_rows(
+  risk_at(fit_tb,       method_labels[["tb"]],       nrow(dd)),
+  risk_at(fit_km,       method_labels[["km"]],       nrow(dd)),
+  risk_at(fit_tb_early, method_labels[["tb_early"]], nrow(dd_early))
+)
+
+compare_wide <- compare_long %>%
+  mutate(cell = ifelse(is.na(risk), "-",
+                       sprintf("%.1f%% (%.1f, %.1f)", 100 * risk, 100 * lower, 100 * upper)),
+         col  = paste0(years, " years")) %>%
+  select(method, n, col, cell) %>%
+  pivot_wider(names_from = col, values_from = cell)
+
+write.csv(compare_long, file.path(tab_dir, "cumulative_risk_sensitivity.csv"), row.names = FALSE)
+knitr::kable(compare_wide,
+             caption = "Cumulative risk of dementia (95% CI) by method. '-' = beyond follow-up.")
+```

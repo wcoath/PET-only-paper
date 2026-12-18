@@ -1,8 +1,8 @@
-function [boot_onsets, boot_diffs, diff_summary, boot_tsila, boot_gmm, meta] = ...
+function [boot_onsets, boot_diffs, diff_summary, boot_tsila, boot_tdrs, boot_gmm, meta] = ...
     SILA_strata_hybrid_bootstrap(age, val, subid, strata, dt, val0, maxi, B, varargin)
 % SILA_STRATA_HYBRID_BOOTSTRAP  Paired pooled-vs-stratified SILA bootstrap
 %
-%   [boot_onsets, boot_diffs, diff_summary, boot_tsila, boot_gmm, meta] = ...
+%   [boot_onsets, boot_diffs, diff_summary, boot_tsila, boot_tdrs, boot_gmm, meta] = ...
 %       SILA_strata_hybrid_bootstrap(age, val, subid, strata, dt, val0, maxi, B)
 %
 %   Runs B bootstrap replicates designed to test whether individual SILA
@@ -91,6 +91,10 @@ function [boot_onsets, boot_diffs, diff_summary, boot_tsila, boot_gmm, meta] = .
 %   'sk'            - fixed LOESS smoothing kernel for SILA (default: auto)
 %   'align_event'   - SILA_estimate alignment: 'first','last','all' (def 'last')
 %   'truncate_aget0'- SILA_estimate truncation: 'yes'/'no' (default 'yes')
+%   'extrap_years'  - numeric: number of years used to fit the linear model
+%                     that extrapolates beyond the modeled curve in
+%                     SILA_estimate (default 3). Applied identically to the
+%                     pooled and stratified fits in every replicate.
 %   'use_gmm'       - derive threshold via 2-component GMM (default false;
 %                     auto-true when val0 is empty)
 %   'gmm_threshold_scope' - 'pooled' (one GMM threshold from the pooled
@@ -99,10 +103,29 @@ function [boot_onsets, boot_diffs, diff_summary, boot_tsila, boot_gmm, meta] = .
 %   'gmm_n_sd'      - SDs above lower-component mean for GMM threshold (def 2)
 %   'gmm_input'     - 'baseline'|'last'|'average'|'all' (default 'baseline')
 %   'gmm_replicates'- EM restarts inside fitgmdist (default 5)
-%   'save_boot_tsila' - keep per-replicate value-vs-time curves for pooled
-%                     and stratified models (default true). Set false for
-%                     large B to save memory.
+%   'save_boot_tsila' - keep per-replicate value-vs-time curves (boot_tsila)
+%                     AND per-replicate discrete rate-sampling tables
+%                     (boot_tdrs) for pooled and stratified models
+%                     (default true). Set false for large B to save memory.
 %   'verbose'       - print progress (default true)
+%
+%   SHARED-RESAMPLE OPTIONS (for comparing processing methods replicate-by-
+%   replicate; see sila_studycomp_strata_shared_bootstrap_cohort_tracer_trunc.m)
+%   'boot_ids'      - B x 1 cell; cell b holds the ORIGINAL subject ids drawn
+%                     (with replacement) for replicate b. When supplied, the
+%                     internal resampling step is skipped and these ids are
+%                     used instead, so several calls (e.g. one per processing
+%                     method) can share exactly the same participant draws.
+%                     Default {} (resample internally, as before).
+%   'rep_seed_base' - if set, the RNG is reset to rep_seed_base + b at the
+%                     start of replicate b. All noise draws for that replicate
+%                     are then taken from fixed per-(copy, scan) normal
+%                     deviates, so calls with the same rep_seed_base and the
+%                     same boot_ids receive identical noise deviates for the
+%                     same scans. Default [] (no per-replicate reseeding).
+%   'max_scans'     - columns of the per-replicate deviate matrices; must be
+%                     >= the maximum number of scans for any subject and must
+%                     be identical across calls that share noise. Default 50.
 %
 %   OUTPUT ARGUMENTS
 %   -----------------------------------------------------------------------
@@ -124,6 +147,11 @@ function [boot_onsets, boot_diffs, diff_summary, boot_tsila, boot_gmm, meta] = .
 %   boot_tsila   - table: stacked SILA curves. Columns include adtime, val,
 %                  bootstrap, model ('pooled' or the stratum level), plus
 %                  the native tsila columns. Empty if save_boot_tsila false.
+%   boot_tdrs    - table: stacked discrete rate-sampling tables (one per fit).
+%                  Columns include val, rate, ratestd, npos, tot, ci, skern,
+%                  bootstrap, model ('pooled' or the stratum level). Saved
+%                  under the same save_boot_tsila switch as boot_tsila;
+%                  empty if save_boot_tsila false.
 %   boot_gmm     - table: per (replicate, model) GMM parameters when GMM
 %                  thresholds are used; empty otherwise.
 %   meta         - struct: run configuration and per-replicate bookkeeping
@@ -161,6 +189,7 @@ addParameter(p, 'sigma_frac',     0.05,   @(x) isnumeric(x) && isscalar(x));
 addParameter(p, 'sk',             [],     @(x) isnumeric(x));
 addParameter(p, 'align_event',    'last', @(x) ismember(x, {'first','last','all'}));
 addParameter(p, 'truncate_aget0', 'yes',  @(x) ismember(x, {'yes','no'}));
+addParameter(p, 'extrap_years',   3,      @(x) isnumeric(x) && isscalar(x));
 addParameter(p, 'use_gmm',        false,  @(x) islogical(x) && isscalar(x));
 addParameter(p, 'gmm_threshold_scope', 'pooled', ...
                                           @(x) ismember(x, {'pooled','stratum'}));
@@ -170,6 +199,9 @@ addParameter(p, 'gmm_input',      'baseline', ...
 addParameter(p, 'gmm_replicates', 5,      @(x) isnumeric(x) && isscalar(x) && x >= 1);
 addParameter(p, 'save_boot_tsila', true,  @(x) islogical(x) && isscalar(x));
 addParameter(p, 'verbose',        true,   @(x) islogical(x) && isscalar(x));
+addParameter(p, 'boot_ids',       {},     @iscell);
+addParameter(p, 'rep_seed_base',  [],     @(x) isempty(x) || (isnumeric(x) && isscalar(x)));
+addParameter(p, 'max_scans',      50,     @(x) isnumeric(x) && isscalar(x) && x >= 1);
 
 parse(p, age, val, subid, strata, dt, val0, maxi, B, varargin{:});
 opts = p.Results;
@@ -243,11 +275,35 @@ end
 % Precompute n_obs in the ORIGINAL data per subject (for diff_summary)
 orig_n_obs = arrayfun(@(s) sum(subid == s), subs);
 
+if max(orig_n_obs) > opts.max_scans
+    error('A subject has %d scans but max_scans = %d; increase max_scans (identically for all calls).', ...
+        max(orig_n_obs), opts.max_scans);
+end
+
+% ---- Validate externally supplied resamples ----------------------------
+use_ext_ids = ~isempty(opts.boot_ids);
+if use_ext_ids
+    if numel(opts.boot_ids) ~= B
+        error('boot_ids must have B = %d cells (got %d).', B, numel(opts.boot_ids));
+    end
+    all_ext = unique(vertcat(opts.boot_ids{:}));
+    missing_ext = setdiff(all_ext, subs);
+    if ~isempty(missing_ext)
+        error(['%d subject id(s) in boot_ids are not present in this dataset ' ...
+               '(first: %g). Shared resamples must be drawn from the subject ' ...
+               'set common to every call.'], numel(missing_ext), missing_ext(1));
+    end
+    if opts.verbose
+        fprintf('Resampling: using %d externally supplied (shared) resamples\n', B);
+    end
+end
+
 % =========================================================================
 % 2.  PRE-ALLOCATE
 % =========================================================================
 onset_rows_list = cell(B, 1);  % per-replicate (subject) onset rows
 tsila_list      = cell(B, 1);  % per-replicate stacked curves (pooled+strata)
+tdrs_list       = cell(B, 1);  % per-replicate stacked tdrs tables (pooled+strata)
 gmm_list        = cell(B, 1);  % per-replicate GMM rows
 
 rep_pooled_ok   = false(B, 1);
@@ -266,7 +322,15 @@ for b = 1:B
     %     subject count. The SAME resample feeds the pooled fit and every
     %     stratified fit, which is what makes the comparison paired.
     % ------------------------------------------------------------------
-    if opts.stratified_resample
+    if ~isempty(opts.rep_seed_base)
+        % Per-replicate reseed: identical draws for replicate b in every
+        % call that shares rep_seed_base, independent of worker/job order.
+        rng(opts.rep_seed_base + b, 'twister');
+    end
+
+    if use_ext_ids
+        boot_orig = opts.boot_ids{b};
+    elseif opts.stratified_resample
         boot_orig = [];
         for L = 1:n_levels
             ids_L = subs(sub_level_idx == L);
@@ -279,6 +343,13 @@ for b = 1:B
     end
     boot_orig = boot_orig(:);
 
+    % Fixed normal deviates for this replicate, indexed by (resampled copy
+    % i, scan rank k by age). Noise for a given scan of a given copy is then
+    % the same in every call sharing rep_seed_base and boot_ids, regardless
+    % of how many other values are flagged sparse in that call's data.
+    Zs = randn(numel(boot_orig), opts.max_scans);   % sparse-noise deviates
+    Zj = randn(numel(boot_orig), opts.max_scans);   % tie-break jitter deviates
+
     % ------------------------------------------------------------------
     % 3b. EXPAND TO OBSERVATION-LEVEL ARRAYS WITH UNIQUE COPY IDs
     %     A subject resampled k times becomes k trajectories, each with a
@@ -286,15 +357,20 @@ for b = 1:B
     % ------------------------------------------------------------------
     nb = numel(boot_orig);
     bd_age = []; bd_val = []; bd_uid = []; bd_oid = []; bd_lvl = [];
+    bd_zs  = []; bd_zj  = [];
     for i = 1:nb
         sid  = boot_orig(i);
-        idx  = (subid == sid);
-        no   = sum(idx);
+        idx  = find(subid == sid);
+        [~, ord] = sort(age(idx));          % scan rank by age -> deviate column
+        idx  = idx(ord);
+        no   = numel(idx);
         bd_age = [bd_age; age(idx)];                         %#ok<AGROW>
         bd_val = [bd_val; val(idx)];                         %#ok<AGROW>
         bd_uid = [bd_uid; repmat(i, no, 1)];                 %#ok<AGROW>
         bd_oid = [bd_oid; repmat(sid, no, 1)];               %#ok<AGROW>
         bd_lvl = [bd_lvl; repmat(sub_level_idx(subs == sid), no, 1)]; %#ok<AGROW>
+        bd_zs  = [bd_zs;  Zs(i, 1:no)'];                     %#ok<AGROW>
+        bd_zj  = [bd_zj;  Zj(i, 1:no)'];                     %#ok<AGROW>
     end
 
     % ------------------------------------------------------------------
@@ -310,7 +386,7 @@ for b = 1:B
 
     [pooled, gmm_pooled] = fit_one_block( ...
         bd_age, bd_val, bd_uid, bd_oid, dt, maxi, opts, ...
-        opts.use_gmm, gmm_fixed_thr);
+        opts.use_gmm, gmm_fixed_thr, bd_zs, bd_zj);
 
     if isempty(pooled)
         if opts.verbose
@@ -337,6 +413,7 @@ for b = 1:B
     % ------------------------------------------------------------------
     strat_onset_by_uid = containers.Map('KeyType','double','ValueType','double');
     level_curves = {};
+    level_drs    = {};
     for L = 1:n_levels
         sel = (bd_lvl == L);
         if ~any(sel), continue; end
@@ -351,7 +428,8 @@ for b = 1:B
 
         [stratL, gmm_L] = fit_one_block( ...
             bd_age(sel), bd_val(sel), bd_uid(sel), bd_oid(sel), ...
-            dt, maxi, opts, strat_thr_mode, strat_thr_value);
+            dt, maxi, opts, strat_thr_mode, strat_thr_value, ...
+            bd_zs(sel), bd_zj(sel));
 
         if isempty(stratL)
             continue
@@ -370,6 +448,12 @@ for b = 1:B
             c.bootstrap = repmat(b, height(c), 1);
             c.model     = repmat(string(levels{L}), height(c), 1);
             level_curves{end+1} = c; %#ok<AGROW>
+        end
+        if opts.save_boot_tsila && ~isempty(stratL.tdrs)
+            d = stratL.tdrs;
+            d.bootstrap = repmat(b, height(d), 1);
+            d.model     = repmat(string(levels{L}), height(d), 1);
+            level_drs{end+1} = d; %#ok<AGROW>
         end
         if opts.use_gmm && ~isempty(gmm_L)
             gmm_L.bootstrap = b;
@@ -441,6 +525,18 @@ for b = 1:B
         if ~isempty(cc)
             tsila_list{b} = vertcat(cc{:});
         end
+
+        dd = {};
+        if ~isempty(pooled.tdrs)
+            dp = pooled.tdrs;
+            dp.bootstrap = repmat(b, height(dp), 1);
+            dp.model     = repmat("pooled", height(dp), 1);
+            dd{end+1} = dp; %#ok<AGROW>
+        end
+        dd = [dd, level_drs]; %#ok<AGROW>
+        if ~isempty(dd)
+            tdrs_list{b} = vertcat(dd{:});
+        end
     end
 
     if opts.use_gmm && ~isempty(gmm_pooled)
@@ -464,6 +560,7 @@ end
 % =========================================================================
 boot_onsets = vertcat_nonempty(onset_rows_list);
 boot_tsila  = vertcat_nonempty(tsila_list);
+boot_tdrs   = vertcat_nonempty(tdrs_list);
 boot_gmm    = vertcat_nonempty(gmm_list);
 
 if isempty(boot_onsets)
@@ -567,10 +664,16 @@ end % ===================== MAIN FUNCTION END =============================
 %   threshold_used (scalar). gmm_row is a struct or [].
 % =========================================================================
 function [out, gmm_row] = fit_one_block(a, v, uid, oid, dt, maxi, opts, ...
-                                        use_gmm_here, thr_fixed)
+                                        use_gmm_here, thr_fixed, zs, zj)
 out = []; gmm_row = [];
 
 a = a(:); v = v(:); uid = uid(:); oid = oid(:);
+
+% Pre-drawn deviates (shared-noise mode). Fall back to fresh draws if the
+% caller did not supply them (original behaviour).
+if nargin < 10 || isempty(zs), zs = randn(numel(v), 1); end
+if nargin < 11 || isempty(zj), zj = randn(numel(v), 1); end
+zs = zs(:); zj = zj(:);
 
 % ---- Per-subject mean within this block -> value bins for sparseness ----
 u_oid = unique(oid);
@@ -597,9 +700,9 @@ sparse_oid = u_oid(sparse_bin(sub_bin));
 sig = opts.sigma_frac * std(v, 'omitnan');
 is_sparse_obs = ismember(oid, sparse_oid);
 vv = v;
-vv(is_sparse_obs) = vv(is_sparse_obs) + randn(sum(is_sparse_obs),1) * sig;
+vv(is_sparse_obs) = vv(is_sparse_obs) + zs(is_sparse_obs) * sig;
 vv = min(max(vv, vmin), vmax);
-vv = vv + randn(numel(vv),1) * 1e-6;
+vv = vv + zj * 1e-6;
 
 % ---- Restrict to multi-obs trajectories for SILA training --------------
 u_uid = unique(uid);
@@ -630,9 +733,9 @@ end
 % ---- SILA fit ----------------------------------------------------------
 try
     if isempty(opts.sk)
-        [tsila_b, ~] = SILA(a(multi), vv(multi), uid(multi), dt, thr, maxi);
+        [tsila_b, tdrs_b] = SILA(a(multi), vv(multi), uid(multi), dt, thr, maxi);
     else
-        [tsila_b, ~] = SILA(a(multi), vv(multi), uid(multi), dt, thr, maxi, opts.sk);
+        [tsila_b, tdrs_b] = SILA(a(multi), vv(multi), uid(multi), dt, thr, maxi, opts.sk);
     end
 catch
     return
@@ -642,7 +745,8 @@ end
 try
     onset = SILA_estimate(tsila_b, a, vv, uid, ...
         'align_event',    opts.align_event, ...
-        'truncate_aget0', opts.truncate_aget0);
+        'truncate_aget0', opts.truncate_aget0, ...
+        'extrap_years',   opts.extrap_years);
 catch
     return
 end
@@ -655,8 +759,10 @@ out.estaget0       = onset.estaget0(ia);
 out.threshold_used = thr;
 if opts.save_boot_tsila
     out.tsila = tsila_b;
+    out.tdrs  = tdrs_b;
 else
     out.tsila = [];
+    out.tdrs  = [];
 end
 end
 

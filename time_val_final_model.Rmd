@@ -54,7 +54,12 @@ df <- df %>%
   group_by(participant_id,proc) %>%
   mutate(amy_status = factor(ifelse(any(cl >= 20),"A+","A-"),levels = c("A-","A+"))) %>%
   ungroup()
-           
+
+
+updated.qc <- read.csv("G:/Team/Betthauser_LAB/Analyses/wcoath/projects/AMY-TEMPOS_QC/petonly_qc_status_20260809.csv") %>%
+  select(-file_name, -file_path)
+
+df <- left_join(df, updated.qc, by = c("participant_id","pet_age","tracer"))
 ```
 
 
@@ -273,7 +278,7 @@ p <- combined.df %>%
   #scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
   scale_color_manual(values = cbbPalette, name  = "Tracer")+
   scale_x_continuous(breaks = c(min_adtime, seq(0,50,10)), labels = c("A-", "0", "10", "20", "30","40", "50")) +
-  labs(y = "CL", x = "Amyloid time (years)")+
+  labs(y = "CL", x = "Time from A+ at 20 CL (yrs)")+
   theme_minimal() +
   theme(axis.text = element_text(size=14),
         axis.title = element_text(size=14),
@@ -292,7 +297,7 @@ dev.off()
 
 ```
 
-Longitudinal scans only
+all scans
 
 ```{r}
 
@@ -308,7 +313,7 @@ p <- combined.df %>%
   scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
   scale_color_manual(values = cbbPalette, name  = "Tracer")+
   scale_x_continuous(breaks = seq(50,90,10)) +
-  labs(y = "CL", x = "Age at scan (years)")+
+  labs(y = "Centiloids", x = "Age at scan (years)")+
   theme_minimal() +
   theme(axis.text = element_text(size=14),
         axis.title = element_text(size=14),
@@ -330,18 +335,18 @@ p <- combined.df %>%
   ggplot(aes(x=estdtt0,y=cl)) +
   geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
   geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.25) +
+  geom_line(aes(group=subid),alpha=0.15) +
   geom_ribbon(data = boot_band %>%
     filter(proc=="TEMPOS-COMP", !is.na(lower), !is.na(upper)),
     mapping = aes(x = x, ymin = lower, ymax = upper),
-    inherit.aes = FALSE, fill = "red", alpha = 0.15) +
-  geom_point(alpha=0.25) +
-  geom_line(aes(group=subid),alpha=0.15) +
+    inherit.aes = FALSE, fill = "red", alpha = 0.45) +
   geom_line(data = pooled_full_tsila %>%
     filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
   scale_shape_manual(values = c(16,1), name  = "Truncated", labels = c("No","Yes"))+
   scale_color_manual(values = cbbPalette, name  = "Tracer")+
   scale_x_continuous(breaks = c(min_adtime, seq(0,50,10)), labels = c("A-", "0", "10", "20", "30","40", "50")) +
-  labs(y = "CL", x = "Amyloid time (years)")+
+  labs(y = "Centiloids", x = "Time from A+ at 20 CL (yrs)")+
   theme_minimal() +
   theme(axis.text = element_text(size=14),
         axis.title = element_text(size=14),
@@ -358,7 +363,131 @@ png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_aligned_time_val.png"), res=600
 p
 dev.off()
 
+ggsave(
+  filename = file.path(out_dir, "Figure4.tiff"),
+  plot = p,
+  device = "tiff",
+  width = 6.5, height = 5, units = "in",
+  dpi = 600,
+  compression = "lzw",
+  bg = "white"
+)
+
+
 ```
+
+all scans, qc info
+
+```{r}
+combined.df$reconcile <- factor(combined.df$reconcile, levels = c("pass","borderline","fail",NA))
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  ggplot(aes(x=pet_age,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  #geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.35,aes(col=reconcile)) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  #geom_line(data = pooled_full_tsila %>%
+   # filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="red",size=0.75) +
+  scale_color_manual(values = c("green","orange","red","grey"), name  = "QC")+
+  scale_x_continuous(breaks = seq(50,90,10)) +
+  labs(y = "Centiloids", x = "Age at scan (years)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_spaghetti_QC.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  ggplot(aes(x=estdtt0,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_point(alpha=0.35, aes(col=reconcile)) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  geom_ribbon(data = boot_band %>%
+    filter(proc=="TEMPOS-COMP", !is.na(lower), !is.na(upper)),
+    mapping = aes(x = x, ymin = lower, ymax = upper),
+    inherit.aes = FALSE, fill = "black", alpha = 0.45) +
+  geom_line(data = pooled_full_tsila %>%
+    filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="black",size=0.75) +
+  scale_color_manual(values = c("green","orange","red","grey"), name  = "QC")+
+  scale_x_continuous(breaks = c(min_adtime, seq(0,50,10)), labels = c("A-", "0", "10", "20", "30","40", "50")) +
+  labs(y = "Centiloids", x = "Time from A+ at 20 CL (yrs)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_aligned_time_val_QC.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+
+
+p <- combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  group_by(participant_id) %>%
+  filter(any(reconcile == "fail" | reconcile == "borderline")) %>%
+  ungroup() %>%
+  ggplot(aes(x=estdtt0,y=cl)) +
+  geom_hline(yintercept = 20, linetype = "dashed",col="grey") +
+  geom_vline(xintercept = 0, linetype = "dashed",col="grey") +
+  geom_ribbon(data = boot_band %>%
+    filter(proc=="TEMPOS-COMP", !is.na(lower), !is.na(upper)),
+    mapping = aes(x = x, ymin = lower, ymax = upper),
+    inherit.aes = FALSE, fill = "black", alpha = 0.45) +
+  geom_line(data = pooled_full_tsila %>%
+    filter(proc=="TEMPOS-COMP"), mapping = aes(x = adtime, y = cl), col="black",size=0.75) +
+  geom_point(alpha=0.45, aes(col=reconcile)) +
+  geom_line(aes(group=subid),alpha=0.15) +
+  scale_color_manual(values = c("green","orange","red","grey"), name  = "QC")+
+  scale_x_continuous(breaks = c(min_adtime, seq(0,50,10)), labels = c("A-", "0", "10", "20", "30","40", "50")) +
+  labs(y = "Centiloids", x = "Time from A+ at 20 CL (yrs)")+
+  theme_minimal() +
+  theme(axis.text = element_text(size=14),
+        axis.title = element_text(size=14),
+        plot.title = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.text = element_text(size=12),
+        legend.position = "bottom",
+        legend.background = element_rect(fill=NA,colour="grey"),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.text = element_text(size=12,hjust=0.5))
+p
+
+png(paste0(out_dir,"/AMY-TEMPOS-COMP_full_pooled_aligned_time_val_QC_nopass.png"), res=600, units = "in",width=6.5, height=5)
+p
+dev.off()
+
+
+combined.df %>%
+  filter(proc=="TEMPOS-COMP") %>%
+  select(participant_id,cohort,tracer,reconcile,reason,cl) %>%
+  group_by(reconcile,reason) %>%
+  summarise(n = n(), mean_cl = mean(cl))
+  
+
+```
+
 
 Example plot with milestones
 
@@ -394,8 +523,8 @@ milestones <- milestones %>%
 
 ## tau transition zone
 tau_zone <- tibble(
-  cl_start = 50,
-  cl_end   = 70
+  cl_start = 40,
+  cl_end   = 100
 ) %>%
   mutate(
     t_start = approx(
@@ -431,8 +560,8 @@ p <- ggplot(curve_dat, aes(adtime, cl)) +
     "rect",
     xmin = -Inf,
     xmax = tau_zone$t_end,
-    ymin = 50,
-    ymax = 70,
+    ymin = 40,
+    ymax = 100,
     fill = "#F28E2B",
     alpha = 0.05
   ) +
@@ -470,47 +599,47 @@ p <- ggplot(curve_dat, aes(adtime, cl)) +
       x = tau_zone$t_start,
       xend = tau_zone$t_start,
       y = -Inf,
-      yend = 50
+      yend = 40
     ),
     color = "#F28E2B",
     linewidth = 1
   ) +
 
-  geom_segment(
-    aes(
-      x = tau_zone$t_end,
-      xend = tau_zone$t_end,
-      y = -Inf,
-      yend = 70
-    ),
-    color = "#F28E2B",
-    linewidth = 1
-  ) +
+  # geom_segment(
+  #   aes(
+  #     x = tau_zone$t_end,
+  #     xend = tau_zone$t_end,
+  #     y = -Inf,
+  #     yend = 70
+  #   ),
+  #   color = "#F28E2B",
+  #   linewidth = 1
+  # ) +
 
   ## tau horizontal boundaries
   geom_segment(
     aes(
       x = -Inf,
       xend = tau_zone$t_start,
-      y = 50,
-      yend = 50
+      y = 40,
+      yend = 40
     ),
     color = "#F28E2B",
     linewidth = 0.9,
     linetype = "dotted"
   ) +
 
-  geom_segment(
-    aes(
-      x = -Inf,
-      xend = tau_zone$t_end,
-      y = 70,
-      yend = 70
-    ),
-    color = "#F28E2B",
-    linewidth = 0.9,
-    linetype = "dotted"
-  ) +
+  # geom_segment(
+  #   aes(
+  #     x = -Inf,
+  #     xend = tau_zone$t_end,
+  #     y = 70,
+  #     yend = 70
+  #   ),
+  #   color = "#F28E2B",
+  #   linewidth = 0.9,
+  #   linetype = "dotted"
+  # ) +
 
   ## trajectory
   geom_line(
@@ -554,12 +683,7 @@ p <- ggplot(curve_dat, aes(adtime, cl)) +
     size = 4,
     color = "#F28E2B",
     label = paste0(
-      "50-70 CL: Transition zone for tau positivity (~",
-      round(tau_zone$t_start),
-      "-",
-      round(tau_zone$t_end),
-      " yrs)"
-    )
+      ">40 CL: Transition to tau positivity (from ~",round(tau_zone$t_start), " yrs)")
   ) +
 
   ## reference line
@@ -583,8 +707,8 @@ p <- ggplot(curve_dat, aes(adtime, cl)) +
 
   labs(
     y = "Centiloids",
-    x = "Time from A+ at 20 CL (yrs)",
-    title = "Key milestones on the amyloid timeline"
+    x = "Time from A+ at 20 CL (yrs)"#,
+    #title = "Key milestones on the amyloid timeline"
   ) +
 
   theme_minimal() +

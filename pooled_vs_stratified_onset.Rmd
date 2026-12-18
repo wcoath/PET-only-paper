@@ -1,0 +1,362 @@
+---
+title: "Pooled vs. stratified amyloid onset age estimates across processing methods"
+author: ""
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+params:
+  data_path: "G:/Team/Betthauser_LAB/Analyses/wcoath/projects/PETonly_clock_paper/output/stratified_paired_bootstrap_cohort_tracer_trunc/realign_full_sample/all_cohort_fulldata_single_onsets.csv"          # path to CSV; leave "" to run on simulated data
+  equiv_margin: 2        # equivalence margin in years (pre-specify!)
+  n_boot: 200           # cluster bootstrap replicates
+  seed: 2026
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5)
+```
+
+# Overview
+
+**Question.** Do onset-age estimates from a model pooled across cohorts differ from
+estimates from cohort-stratified models, and is that disagreement larger for
+non-harmonized proc (A) than for centrally harmonized processing (B, C)?
+
+**Outcome.** For each participant x proc method:
+`d = est_onset_age_pooled - est_onset_age_stratified` (years).
+
+**Analyses.**
+
+1. Descriptives and Bland-Altman plots
+2. Signed bias: mixed model on `d`
+3. Magnitude of disagreement: mixed model on `|d|` (**primary hypothesis**)
+4. Spread of disagreement: dispersion model (does harmonization tighten limits of agreement?)
+5. Agreement metrics (CCC, limits of agreement) with cluster-bootstrap 95% CIs
+6. Equivalence tests (TOST) for harmonized methods
+
+# Packages
+
+```{r packages}
+pkgs <- c("dplyr", "tidyr", "ggplot2", "lme4", "lmerTest", "emmeans",
+          "glmmTMB", "DHARMa", "performance", "DescTools", "boot", "knitr")
+missing <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(missing)) install.packages(missing)
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+emm_options(lmer.df = "satterthwaite")
+set.seed(params$seed)
+```
+
+# Data
+
+The data are expected in **long format**: one row per participant x proc method,
+with columns `subid`, `cohort`, `proc` (A/B/C),
+`est_onset_age_pooled`, `est_onset_age_stratified`.
+
+If `params$data_path` is empty, simulated data with the hypothesized pattern are
+generated so the script can be tested end to end.
+
+```{r load-data}
+if (nzchar(params$data_path)) {
+  dat_raw <- read.csv(params$data_path)
+} else {
+  # ---- Simulated data (for testing only) ----
+  n_per_cohort <- c(120, 80, 150)
+  cohorts <- paste0("Cohort", 1:3)
+  ids <- data.frame(
+    subid = seq_len(sum(n_per_cohort)),
+    cohort = rep(cohorts, n_per_cohort)
+  )
+  ids$true_onset <- rnorm(nrow(ids), 68, 6)
+  # cohort-specific shift of stratified vs pooled, shrinking with harmonization
+  shift <- list(A = c(3.5, -2.5, 1.0), B = c(0.8, -0.6, 0.3), C = c(0.5, -0.4, 0.2))
+  noise <- c(A = 2.0, B = 1.0, C = 0.9)
+  dat_raw <- do.call(rbind, lapply(c("A", "B", "C"), function(p) {
+    k <- match(ids$cohort, cohorts)
+    pooled <- ids$true_onset + rnorm(nrow(ids), 0, 1)
+    data.frame(subid = ids$subid,
+               cohort = ids$cohort,
+               proc = p,
+               est_onset_age_pooled = pooled,
+               est_onset_age_stratified = pooled - shift[[p]][k] +
+                 rnorm(nrow(ids), 0, noise[[p]]))
+  }))
+}
+
+dat <- dat_raw |>
+  filter(apos_at_align==T) %>% #amyloid poitive only
+  mutate(subid = factor(subid),
+         cohort         = factor(cohort),
+         proc     = factor(proc, levels = c("Study-specific", "TEMPOS-WC", "TEMPOS-COMP")),
+         d              = est_onset_age_pooled - est_onset_age_stratified,
+         abs_d          = abs(d),
+         mean_est       = (est_onset_age_pooled + est_onset_age_stratified) / 2)
+```
+
+## Data checks
+
+```{r checks}
+# Each participant should belong to exactly one cohort...
+stopifnot(all(tapply(dat$cohort, dat$subid,
+                     function(x) length(unique(x))) == 1))
+
+# ...and have one row per proc method
+rows_per_id <- table(dat$subid)
+table(rows_per_id)
+
+# Missing estimates by cell 
+dat |>
+  group_by(proc, cohort) |>
+  summarise(n = n(),
+            missing_pooled     = sum(is.na(est_onset_age_pooled)),
+            missing_stratified = sum(is.na(est_onset_age_stratified)),
+            .groups = "drop") |>
+  kable()
+
+dat <- dat |> filter(!is.na(d))
+```
+
+# 1. Descriptives
+
+```{r descriptives}
+desc <- dat |>
+  group_by(proc, cohort) |>
+  summarise(n = n(),
+            mean_d     = mean(d),
+            sd_d       = sd(d),
+            mean_abs_d = mean(abs_d),
+            median_abs_d = median(abs_d),
+            .groups = "drop")
+kable(desc, digits = 2)
+
+dat |>
+  group_by(proc) |>
+  summarise(n = n(), mean_d = mean(d), sd_d = sd(d),
+            mean_abs_d = mean(abs_d), .groups = "drop") |>
+  kable(digits = 2, caption = "Pooled across cohorts (note: signed means can cancel across cohorts)")
+```
+
+```{r dist-plot}
+ggplot(dat, aes(proc, d, fill = cohort)) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_boxplot(outlier.alpha = 0.3) +
+  labs(y = "Pooled - stratified onset age (years)", x = "Processing") +
+  theme_bw()
+```
+
+## Bland-Altman plots
+
+```{r bland-altman, fig.height=4.5}
+loa <- dat |>
+  group_by(proc) |>
+  summarise(bias = mean(d), sd = sd(d), .groups = "drop") |>
+  mutate(lower = bias - 1.96 * sd, upper = bias + 1.96 * sd)
+
+ggplot(dat, aes(mean_est, d)) +
+  geom_point(aes(colour = cohort), alpha = 0.5, size = 1.2) +
+  geom_hline(data = loa, aes(yintercept = bias)) +
+  geom_hline(data = loa, aes(yintercept = lower), linetype = 2) +
+  geom_hline(data = loa, aes(yintercept = upper), linetype = 2) +
+  facet_wrap(~ proc) +
+  labs(x = "Mean of pooled and stratified estimate (years)",
+       y = "Pooled - stratified (years)",
+       title = "Bland-Altman: bias (solid) and 95% limits of agreement (dashed)") +
+  theme_bw()
+```
+
+# 2. Signed bias
+
+Is pooled different from stratified within each proc x cohort cell?
+Cohort is fixed (3 levels is too few for a random effect); participant random intercept
+accounts for the 3 repeated measures per person.
+
+```{r bias-model}
+m_bias <- lmer(d ~ proc * cohort + (1 | subid), data = dat)
+anova(m_bias)
+
+emm_bias_cell <- emmeans(m_bias, ~ proc | cohort)
+summary(emm_bias_cell, infer = TRUE) |> kable(digits = 3,
+  caption = "Mean pooled - stratified difference (years), 95% CI, test vs 0")
+
+# Marginal over cohorts (weighted by cohort size) - interpret with caution if signs differ by cohort
+emm_bias_marg <- emmeans(m_bias, ~ proc, weights = "proportional")
+summary(emm_bias_marg, infer = TRUE) |> kable(digits = 3)
+```
+
+```{r bias-diagnostics}
+check_model(m_bias, check = c("qq", "homogeneity", "reqq"))
+```
+
+# 3. Magnitude of disagreement (primary hypothesis)
+
+Hypothesis: |d| is larger for A than for B and C.
+
+```{r mag-model}
+m_mag <- lmer(abs_d ~ proc * cohort + (1 | subid), data = dat)
+anova(m_mag)
+
+emm_mag <- emmeans(m_mag, ~ proc, weights = "proportional")
+summary(emm_mag, infer = TRUE) |> kable(digits = 3,
+  caption = "Estimated mean |pooled - stratified| (years)")
+
+mag_contrasts <- list("A - B"          = c(1, -1, 0),
+                      "A - C"          = c(1, 0, -1),
+                      "B - C"          = c(0, 1, -1),
+                      "A - mean(B, C)" = c(1, -0.5, -0.5))
+contrast(emm_mag, mag_contrasts, adjust = "holm") |>
+  summary(infer = TRUE) |> kable(digits = 3,
+  caption = "Contrasts in mean |d| (years), Holm-adjusted")
+
+# Per-cohort contrasts
+contrast(emmeans(m_mag, ~ proc | cohort), mag_contrasts[1:3], adjust = "holm") |>
+  summary(infer = TRUE) |> kable(digits = 3)
+```
+
+```{r mag-diagnostics}
+check_model(m_mag, check = c("qq", "homogeneity"))
+```
+
+## Sensitivity: Gamma GLMM on |d| (log link)
+
+|d| is non-negative and right-skewed. A Gamma model gives ratio effects
+("disagreement under B is X% of that under A"). A small offset handles exact zeros.
+
+```{r mag-gamma}
+eps <- 0.01
+m_mag_g <- glmmTMB(I(abs_d + eps) ~ proc * cohort + (1 | subid),
+                   family = Gamma(link = "log"), data = dat)
+plot(simulateResiduals(m_mag_g))
+
+emm_mag_g <- emmeans(m_mag_g, ~ proc, weights = "proportional", type = "response")
+contrast(emmeans(m_mag_g, ~ proc, weights = "proportional"),
+         mag_contrasts, adjust = "holm", type = "response") |>
+  summary(infer = TRUE) |> kable(digits = 3,
+  caption = "Ratios of mean |d| (e.g., A/B > 1 means more disagreement under A)")
+```
+
+# 4. Spread of disagreement
+
+Does harmonization reduce the variability of d (i.e., narrow the limits of agreement),
+independent of mean bias?
+
+```{r dispersion}
+m_disp <- glmmTMB(d ~ proc * cohort + (1 | subid),
+                  dispformula = ~ proc, data = dat)
+m_disp0 <- glmmTMB(d ~ proc * cohort + (1 | subid),
+                   dispformula = ~ 1, data = dat)
+anova(m_disp0, m_disp)  # LRT: does residual SD differ by proc?
+
+disp_coef <- summary(m_disp)$coefficients$disp
+sd_ratio <- data.frame(
+  term     = rownames(disp_coef),
+  ratio_sd = exp(disp_coef[, "Estimate"] / 2),
+  lwr      = exp((disp_coef[, "Estimate"] - 1.96 * disp_coef[, "Std. Error"]) / 2),
+  upr      = exp((disp_coef[, "Estimate"] + 1.96 * disp_coef[, "Std. Error"]) / 2)
+)
+# glmmTMB's Gaussian dispersion is on the log-variance scale; /2 converts to SD.
+# Intercept row = residual SD for A; other rows = SD ratio vs A.
+kable(sd_ratio, digits = 3, row.names = FALSE)
+```
+
+# 5. Agreement metrics with cluster-bootstrap CIs
+
+The bootstrap resamples **participants** (keeping all 3 proc rows together),
+so within-person correlation across methods is preserved.
+
+```{r agreement-functions}
+agree_stats <- function(df) {
+  out <- lapply(split(df, df$proc), function(x) {
+    c(bias     = mean(x$d),
+      mean_abs = mean(x$abs_d),
+      sd_d     = sd(x$d),
+      loa_low  = mean(x$d) - 1.96 * sd(x$d),
+      loa_high = mean(x$d) + 1.96 * sd(x$d),
+      ccc      = DescTools::CCC(x$est_onset_age_pooled,
+                                x$est_onset_age_stratified)$rho.c$est,
+      dz       = mean(x$d) / sd(x$d))
+  })
+  s <- unlist(out)  # names like "A.bias"
+  c(s,
+    "diff.mean_abs.A-B" = s[["A.mean_abs"]] - s[["B.mean_abs"]],
+    "diff.mean_abs.A-C" = s[["A.mean_abs"]] - s[["C.mean_abs"]],
+    "diff.mean_abs.B-C" = s[["B.mean_abs"]] - s[["C.mean_abs"]],
+    "diff.ccc.B-A"      = s[["B.ccc"]] - s[["A.ccc"]],
+    "diff.ccc.C-A"      = s[["C.ccc"]] - s[["A.ccc"]],
+    "diff.ccc.C-B"      = s[["C.ccc"]] - s[["B.ccc"]],
+    "ratio.sd.B/A"      = s[["B.sd_d"]] / s[["A.sd_d"]],
+    "ratio.sd.C/A"      = s[["C.sd_d"]] / s[["A.sd_d"]])
+}
+
+# Stratified by cohort so each bootstrap sample keeps the cohort sizes
+by_id   <- split(dat, dat$subid, drop = TRUE)
+id_tab  <- data.frame(subid = names(by_id),
+                      cohort = sapply(by_id, function(x) as.character(x$cohort[1])))
+
+boot_fn <- function(id_df, i) {
+  agree_stats(do.call(rbind, by_id[id_df$subid[i]]))
+}
+```
+
+```{r agreement-boot, cache=TRUE}
+bt <- boot(id_tab, boot_fn, R = params$n_boot, strata = factor(id_tab$cohort))
+```
+
+```{r agreement-table}
+ci <- t(sapply(seq_along(bt$t0), function(j) {
+  b <- boot.ci(bt, type = "perc", index = j)$percent
+  c(estimate = bt$t0[[j]], lwr = b[4], upr = b[5])
+}))
+agree_tab <- data.frame(statistic = names(bt$t0), ci, row.names = NULL)
+kable(agree_tab, digits = 3,
+      caption = "Agreement statistics with cluster-bootstrap percentile 95% CIs")
+```
+
+# 6. Equivalence tests (TOST)
+
+A non-significant difference does not show agreement. Here we test whether the mean
+pooled - stratified difference lies within +/-`r params$equiv_margin` years.
+**The margin must be justified clinically and fixed before looking at results.**
+
+```{r equivalence}
+test(emm_bias_cell, delta = params$equiv_margin, side = "equivalence") |>
+  kable(digits = 3, caption = "TOST on mean signed difference, per proc x cohort")
+
+# Equivalence on the magnitude scale: is mean |d| below the margin?
+test(emm_mag, null = params$equiv_margin, side = "<") |>
+  kable(digits = 3, caption = "One-sided test: mean |d| < margin")
+```
+
+# Summary of results
+
+```{r summary-fig}
+emm_df <- as.data.frame(summary(emmeans(m_mag, ~ proc | cohort), infer = TRUE))
+ggplot(emm_df, aes(proc, emmean, colour = cohort, group = cohort)) +
+  geom_hline(yintercept = params$equiv_margin, linetype = 3) +
+  geom_pointrange(aes(ymin = lower.CL, ymax = upper.CL),
+                  position = position_dodge(width = 0.3)) +
+  geom_line(position = position_dodge(width = 0.3)) +
+  labs(y = "Mean |pooled - stratified| (years), 95% CI", x = "Processing",
+       caption = "Dotted line: equivalence margin") +
+  theme_bw()
+```
+
+**Interpretation notes**
+
+- The primary result is the `A - mean(B, C)` contrast in Section 3, reported in years
+  with its 95% CI; the Gamma model and bootstrap give sensitivity checks.
+- If cohorts show signed biases of opposite direction (Section 2), the marginal signed
+  mean is misleading; report per-cohort biases.
+- If d is nearly constant within each cohort x proc cell, the systematic signal
+  rests on only 3 cohorts per method; participant-level p-values overstate how general
+  the harmonization effect is. Say so in the discussion.
+- Onset ages are model estimates; their estimation uncertainty is not propagated here.
+  Stratified models use fewer data and are noisier, which inflates |d| somewhat.
+
+# Session info
+
+```{r session}
+sessionInfo()
+```
